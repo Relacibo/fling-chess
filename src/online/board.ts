@@ -145,6 +145,7 @@ export class Board {
   private targets = new Map<number, Move[]>();
   private selection: Selection | null = null;
   private highlighted: number | null = null;
+  private hovered: number | null = null;
   private flying: Flying | null = null;
   private samples: { t: number; x: number; y: number }[] = [];
   private rect = { left: 0, top: 0, width: 1, height: 1 };
@@ -592,7 +593,7 @@ export class Board {
       // synthetic events have no active pointer to capture
     }
     this.squareEls[square].classList.add('origin');
-    this.pieceEls.get(square)?.classList.add('ghost');
+    this.pieceEls.get(square)?.classList.add('ghost', 'is-held');
     if (this.showHints) this.drawHints(moves);
     this.samples.length = 0;
     this.samples.push({ t: performance.now(), x: start.x, y: start.y });
@@ -626,12 +627,13 @@ export class Board {
       this.el.releasePointerCapture(selection.pointerId);
     }
     this.squareEls[selection.from].classList.remove('origin');
-    this.pieceEls.get(selection.from)?.classList.remove('ghost');
+    this.pieceEls.get(selection.from)?.classList.remove('ghost', 'is-held');
     this.updateCursor(this.lastPointer.x, this.lastPointer.y);
   }
 
   private onPointerMove(event: PointerEvent): void {
     this.lastPointer = { x: event.clientX, y: event.clientY };
+    this.refreshRect();
     this.updateCursor(event.clientX, event.clientY);
 
     const barrier = this.barrierDrag;
@@ -808,6 +810,7 @@ export class Board {
   private updateCursor(clientX: number, clientY: number): void {
     const { square } = this.boardUnits(clientX, clientY);
     let cursor = 'default';
+    let hover: number | null = null;
     if (this.selection && this.selection.pointerId !== null) {
       cursor = 'grabbing';
     } else if (this.barrierDrag) {
@@ -818,9 +821,19 @@ export class Board {
       const piece = this.game.squares[square];
       if (piece && this.hooks.canMove(piece.color) && this.movesFrom(square).length > 0) {
         cursor = 'grab';
+        hover = square;
       }
     }
     if (!this.busy) this.el.style.cursor = cursor;
+    this.setHover(hover);
+  }
+
+  /** Glow on the piece under the cursor: the one you could influence next. */
+  private setHover(square: number | null): void {
+    if (this.hovered === square) return;
+    if (this.hovered !== null) this.pieceEls.get(this.hovered)?.classList.remove('is-hover');
+    this.hovered = square;
+    if (square !== null) this.pieceEls.get(square)?.classList.add('is-hover');
   }
 
   private setHighlight(square: number | null): void {

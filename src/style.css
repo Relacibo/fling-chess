@@ -1185,3 +1185,22 @@ html.online .clocks .clock-name {
 .barrier-hint[hidden] {
   display: none;
 }
+
+/* the piece you are currently holding glows */
+.piece.ghost.is-held span {
+  opacity: 0.72;
+  filter:
+    drop-shadow(0 0 0.16rem rgba(79, 157, 255, 0.95))
+    drop-shadow(0 0 0.45rem rgba(79, 157, 255, 0.55));
+}
+
+/* piece under the cursor: you may grab it next */
+.piece.is-hover span {
+  filter: drop-shadow(0 0 0.12rem rgba(79, 157, 255, 0.7));
+}
+
+.piece.is-hover.ghost.is-held span {
+  filter:
+    drop-shadow(0 0 0.16rem rgba(79, 157, 255, 0.95))
+    drop-shadow(0 0 0.45rem rgba(79, 157, 255, 0.55));
+}
