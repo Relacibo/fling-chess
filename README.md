@@ -254,10 +254,17 @@ Gegner“.
 
 Sitze werden nicht mehr nach „wer zuerst verbindet“ vergeben, sondern über
 **signierte Tickets**: Der Matchmaker signiert `{game, seat, exp}` mit
-`TICKET_SECRET`, der Spielserver prüft nur. Ein Ticket ist ein Sitz-Ausweis —
-Reload mit demselben Ticket verbindet denselben Sitz (der alte Socket verliert
-ihn). Tickets stehen im Challenge-Link bzw. in `sessionStorage`, nicht in der
-Adresszeile des Erstellers.
+`TICKET_SECRET`, der Spielserver prüft nur. Ein Ticket ist ein Sitz-Ausweis:
+
+- Ein **zweiter Socket** mit demselben Ticket wird abgelehnt, solange der erste
+  noch lebt (Server-Ping, 2 s auf Pong). Die zweite Seite zeigt „Sitz in einem
+  anderen Fenster“ und verbindet nicht weiter.
+- Antwortet der alte Socket nicht (Zombie nach Verbindungsabbruch), **übernimmt**
+  der neue ihn sofort.
+
+Tickets liegen pro Spiel **und Sitz** in `localStorage`; `sessionStorage` merkt
+sich den Sitz des Tabs, damit ein Reload dorthin zurückkommt. Sie stehen nie in
+der Adresszeile des Erstellers.
 
 Gezogen wird per Wurf: schnelle Wischbewegung = Wurf, langsames Ziehen =
 präziser Drop auf das Feld unter dem Cursor. Eine Flugbahn-Vorschau gibt es
@@ -277,12 +284,15 @@ dieselbe Bahn rechnen:
 
 ### Regeln
 
+- **Schwarz sieht von Schwarz aus.** Das Brett wird für Schwarz um 180° gedreht
+  (Figuren bleiben aufrecht), Bedienung und Zielfelder entsprechend gespiegelt.
 - **König schlagen statt Matt.** Es gibt kein Schach und kein Matt: Ein Zug,
   der den eigenen König im Schach lässt, ist erlaubt, und wer den gegnerischen
   König schlägt, gewinnt sofort (`1-0` / `0-1`).
-- **Fehlwurf: Gegner ist dran.** Kommt der Wurf auf keinem legalen Zielfeld zur
-  Ruhe (zu kurz, zu weit, an einer Wand), bleibt die Figur stehen und der
-  Gegner ist am Zug — die Uhr des Werfenden läuft weiter.
+- **Fehlwurf: der Zug bleibt.** Kommt der Wurf auf keinem legalen Zielfeld zur
+  Ruhe (zu kurz, zu weit, an einer Wand), rutscht die Figur zurück und du darfst
+  erneut werfen — nur die eigene Uhr läuft weiter. So bestraft ein schlechter
+  Wurf nicht zusätzlich mit Zugverlust.
 - **Beförderung wie bei Lichess.** Erreicht ein Bauer die letzte Reihe, wartet
   der Zug: Auf dem Zielfeld erscheint die Auswahl Dame/Turm/Läufer/Springer,
   erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
@@ -367,6 +377,8 @@ und dass ein Drop von Schwarz ankommt.
 - Reconnect über das Ticket (Reload, kurzer Verbindungsabbruch); die Seite
   verbindet automatisch neu. Ein Sitz bleibt dem Ticket zugeordnet, auch wenn
   der Socket weg ist — die Uhr läuft weiter, notfalls verliert man auf Zeit.
+- Zwei gleichzeitig offene Fenster mit demselben Ticket: das zweite wird
+  abgewiesen („Sitz in einem anderen Fenster“), bis das erste geschlossen ist.
 - Kein Rematch mit demselben Gegner: nach der Partie gibt es einen neuen
   Challenge-Link oder die Queue. Kein Rating, keine Accounts.
 - Keine Rematch-Funktion, keine Zugliste, kein Chat, keine Haltezeit-Grenze

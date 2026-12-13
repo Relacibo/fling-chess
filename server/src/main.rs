@@ -31,6 +31,8 @@ use axum::Json;
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use tokio::sync::{mpsc, oneshot};
+use tokio::time::Instant as TokioInstant;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
@@ -59,7 +61,19 @@ fn ticket_secret() -> Vec<u8> {
 #[derive(Clone, Default)]
 struct App {
   games: Arc<Mutex<HashMap<String, Arc<Game>>>>,
+  /// Control channel per live socket, used to ping the owner of a seat.
+  controls: Controls,
 }
+
+type Controls = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Control>>>>;
+
+enum Control {
+  /// Ping the socket; `true` = it answered (alive), `false` = zombie.
+  PingProbe(oneshot::Sender<bool>),
+}
+
+/// How long a seat holder has to answer a ping before it counts as dead.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 static CONNECTION_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -147,26 +161,55 @@ async fn ws_handler(
       .or_insert_with(|| Arc::new(Game::new(id.clone())))
       .clone()
   };
-  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed))
+  let controls = app.controls.clone();
+  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed, controls))
 }
 
-async fn handle_socket(socket: WebSocket, game: Arc<Game>, claimed: Option<Seat>) {
+async fn handle_socket(
+  socket: WebSocket,
+  game: Arc<Game>,
+  claimed: Option<Seat>,
+  controls: Controls,
+) {
   let connection = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
-  let seat = game.join(connection, claimed);
-
   let (mut sender, mut incoming) = socket.split();
+
+  // A second socket for a seat that is still held: take over only when the
+  // holder does not answer a ping (a zombie from a dropped connection).
+  if let Some(seat) = claimed {
+    if let Some(owner) = game.seat_connection(seat) {
+      if probe_connection(&controls, owner).await {
+        let text = json!({
+          "type": "error",
+          "fatal": true,
+          "message": "Dieser Sitz ist schon in einem anderen Fenster verbunden – dort weiterspielen oder das Fenster schließen.",
+        })
+        .to_string();
+        let _ = sender.send(Message::Text(text.into())).await;
+        let _ = sender.send(Message::Close(None)).await;
+        return;
+      }
+      tracing::info!("seat {seat:?} taken over: connection {owner} did not answer");
+    }
+  }
+
+  let seat = game.join(connection, claimed);
+  let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
+  controls.lock().unwrap().insert(connection, control_tx);
 
   if sender
     .send(Message::Text(game.welcome_json(seat).into()))
     .await
     .is_err()
   {
+    controls.lock().unwrap().remove(&connection);
     game.leave(connection);
     return;
   }
 
   // subscribe after the welcome: the state in the welcome is already current
   let mut receiver = game.subscribe();
+  let mut probe: Option<(oneshot::Sender<bool>, TokioInstant)> = None;
 
   loop {
     tokio::select! {
@@ -187,6 +230,16 @@ async fn handle_socket(socket: WebSocket, game: Arc<Game>, claimed: Option<Seat>
                   break;
                 }
               }
+            }
+          }
+          Some(Ok(Message::Pong(_))) => {
+            if let Some((reply, _)) = probe.take() {
+              let _ = reply.send(true);
+            }
+          }
+          Some(Ok(Message::Ping(payload))) => {
+            if sender.send(Message::Pong(payload)).await.is_err() {
+              break;
             }
           }
           Some(Ok(Message::Close(_))) | None => break,
@@ -210,10 +263,57 @@ async fn handle_socket(socket: WebSocket, game: Arc<Game>, claimed: Option<Seat>
           Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
         }
       }
+      Some(control) = control_rx.recv() => {
+        match control {
+          Control::PingProbe(reply) => {
+            if probe.is_some() {
+              // a probe is already waiting for its pong: the socket is alive
+              let _ = reply.send(true);
+            } else if sender.send(Message::Ping(Vec::new().into())).await.is_err() {
+              let _ = reply.send(false);
+            } else {
+              probe = Some((reply, TokioInstant::now() + PROBE_TIMEOUT));
+            }
+          }
+        }
+      }
+      _ = sleep_until_deadline(probe.as_ref().map(|(_, at)| *at)) => {
+        if let Some((reply, _)) = probe.take() {
+          let _ = reply.send(false);
+        }
+      }
     }
   }
 
+  if let Some((reply, _)) = probe.take() {
+    let _ = reply.send(false);
+  }
+  controls.lock().unwrap().remove(&connection);
   game.leave(connection);
+}
+
+/// Sleeps until `deadline`, or forever when nothing is pending.
+async fn sleep_until_deadline(deadline: Option<TokioInstant>) {
+  match deadline {
+    Some(at) => tokio::time::sleep_until(at).await,
+    None => std::future::pending::<()>().await,
+  }
+}
+
+/// Asks the owning socket for a pong. `false` = gone, unreachable or silent.
+async fn probe_connection(controls: &Controls, owner: u64) -> bool {
+  let sender = controls.lock().unwrap().get(&owner).cloned();
+  let Some(sender) = sender else {
+    return false;
+  };
+  let (reply, answer) = oneshot::channel();
+  if sender.send(Control::PingProbe(reply)).is_err() {
+    return false;
+  }
+  matches!(
+    tokio::time::timeout(PROBE_TIMEOUT + Duration::from_millis(300), answer).await,
+    Ok(Ok(true))
+  )
 }
 
 /// Returns an optional direct reply (errors, pong); state changes go through
@@ -358,5 +458,39 @@ async fn main() {
   if let Err(error) = axum::serve(listener, router).await {
     eprintln!("server error: {error}");
     std::process::exit(1);
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[tokio::test]
+  async fn probe_reports_a_live_socket() {
+    let controls: Controls = Default::default();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    controls.lock().unwrap().insert(8, tx);
+    tokio::spawn(async move {
+      if let Some(Control::PingProbe(reply)) = rx.recv().await {
+        let _ = reply.send(true);
+      }
+    });
+    assert!(probe_connection(&controls, 8).await);
+  }
+
+  #[tokio::test]
+  async fn probe_reports_a_silent_socket_as_dead() {
+    let controls: Controls = Default::default();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    controls.lock().unwrap().insert(7, tx);
+    let started = TokioInstant::now();
+    assert!(!probe_connection(&controls, 7).await);
+    assert!(started.elapsed() >= Duration::from_millis(1500));
+  }
+
+  #[tokio::test]
+  async fn probe_reports_a_missing_socket_as_dead() {
+    let controls: Controls = Default::default();
+    assert!(!probe_connection(&controls, 9).await);
   }
 }

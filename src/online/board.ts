@@ -121,6 +121,8 @@ export class Board {
   private squaresEl: HTMLDivElement;
   private piecesEl: HTMLDivElement;
   private hintsEl: SVGGElement;
+  private overlayEl: SVGSVGElement;
+  private flippedView = false;
   private trajectoryEl: SVGGElement;
   private trajectoryLine: SVGPathElement;
   private trajectoryDot: SVGCircleElement;
@@ -158,6 +160,7 @@ export class Board {
     this.squaresEl = root.querySelector<HTMLDivElement>('.squares')!;
     this.piecesEl = root.querySelector<HTMLDivElement>('.pieces')!;
     this.hintsEl = root.querySelector<SVGGElement>('.hints')!;
+    this.overlayEl = root.querySelector<SVGSVGElement>('svg.overlay')!;
     this.trajectoryEl = root.querySelector<SVGGElement>('.trajectory')!;
     this.trajectoryLine = root.querySelector<SVGPathElement>('.trajectory-line')!;
     this.trajectoryDot = root.querySelector<SVGCircleElement>('.trajectory-dot')!;
@@ -190,6 +193,24 @@ export class Board {
 
   get busy(): boolean {
     return this.flying !== null;
+  }
+
+  /** True when the board is drawn from Black's side. */
+  get flipped(): boolean {
+    return this.flippedView;
+  }
+
+  /**
+   * Show the board from Black's side: squares and pieces are turned by 180°
+   * (the glyphs stay upright), the pointer is mapped back to the real square.
+   */
+  setFlipped(flipped: boolean): void {
+    if (this.flippedView === flipped) return;
+    this.flippedView = flipped;
+    this.squaresEl.classList.toggle('is-flipped', flipped);
+    this.piecesEl.classList.toggle('is-flipped', flipped);
+    this.overlayEl.classList.toggle('is-flipped', flipped);
+    this.clearSelection();
   }
 
   /** Friction for the next flight and the trajectory preview (0 = ice, 1 = concrete). */
@@ -404,8 +425,12 @@ export class Board {
   }
 
   private boardUnits(clientX: number, clientY: number): { x: number; y: number; square: number | null } {
-    const x = ((clientX - this.rect.left) / this.rect.width) * 8;
-    const y = ((clientY - this.rect.top) / this.rect.height) * 8;
+    let x = ((clientX - this.rect.left) / this.rect.width) * 8;
+    let y = ((clientY - this.rect.top) / this.rect.height) * 8;
+    if (this.flippedView) {
+      x = 8 - x;
+      y = 8 - y;
+    }
     const file = Math.floor(x);
     const rank = Math.floor(y);
     const inside = file >= 0 && file < 8 && rank >= 0 && rank < 8;

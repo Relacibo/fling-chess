@@ -392,12 +392,6 @@ impl Chess {
       .find(|mv| mv.from == from && mv.to == to && mv.promotion == Some(kind))
   }
 
-  /// Passes the turn without a move (a missed throw). En passant expires.
-  pub fn pass_turn(&mut self) {
-    self.turn = self.turn.other();
-    self.ep = None;
-  }
-
   pub fn is_legal(&self, mv: &Move) -> bool {
     let mut probe = self.clone();
     let undo = probe.apply(mv);

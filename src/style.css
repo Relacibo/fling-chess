@@ -277,6 +277,17 @@ button:active {
 
 /* ---------- pieces ---------- */
 
+.squares.is-flipped,
+.pieces.is-flipped,
+.overlay.is-flipped {
+  transform: rotate(180deg);
+}
+
+/* keep the glyphs upright on a flipped board */
+.pieces.is-flipped .piece span {
+  transform: rotate(180deg);
+}
+
 .pieces {
   position: absolute;
   inset: 0;

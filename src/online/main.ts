@@ -165,6 +165,8 @@ let pending: ServerState | null = null;
 let clockTimer = 0;
 let errorTimer = 0;
 let queue: QueueHandle | null = null;
+/** Seat was refused because another live socket holds it: no reconnect. */
+let fatal = false;
 /** Websocket URL of the game this tab is looking at (carries the seat ticket). */
 let activeUrl = '';
 
@@ -233,6 +235,7 @@ function startQueue(): void {
 
 function openGame(game: string, url: string): void {
   activeUrl = url;
+  fatal = false;
   rememberGame(game, url);
   window.history.replaceState(null, '', `${location.pathname}?g=${game}`);
   lobbyEl.hidden = true;
@@ -253,7 +256,14 @@ function openGame(game: string, url: string): void {
     },
     onClose: () => {
       ownThrow = false;
-      showError('Verbindung getrennt – versuche erneut …');
+      if (!fatal) showError('Verbindung getrennt – versuche erneut …');
+    },
+    onFatal: (message) => {
+      fatal = true;
+      ownThrow = false;
+      seatEl.textContent = 'Sitz in einem anderen Fenster';
+      statusEl.textContent = 'Hier ist keine Verbindung mehr';
+      showError(message);
     },
     onOpen: () => {
       errorEl.textContent = '';
@@ -390,6 +400,7 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
   seat = nextSeat;
   seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
   if (nextState.last) shownTs = nextState.last.ts;
+  board.setFlipped(nextSeat === 'b');
   state = nextState;
   receivedAt = performance.now();
   board.setPosition(nextState.fen, nextState.last, promotionOverrides(nextState));
@@ -515,8 +526,10 @@ function paintPromotion(): void {
   el.className = 'promotion';
   el.dataset.to = String(pending.to);
   el.dataset.color = pending.color;
-  el.style.left = `${(pending.to % 8) * 12.5}%`;
-  el.style.top = `${Math.floor(pending.to / 8) * 12.5}%`;
+  const file = pending.to % 8;
+  const rank = Math.floor(pending.to / 8);
+  el.style.left = `${(board.flipped ? 7 - file : file) * 12.5}%`;
+  el.style.top = `${(board.flipped ? 7 - rank : rank) * 12.5}%`;
   for (const kind of ['q', 'r', 'b', 'n'] as const) {
     const button = document.createElement('button');
     button.type = 'button';

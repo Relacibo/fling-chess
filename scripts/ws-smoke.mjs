@@ -192,33 +192,40 @@ async function main() {
   check(dropped.last.to === 28 && dropped.last.thrown === false, 'drop e7e5 arrived as a drop');
   check(dropped.turn === 'w', 'white to move again');
 
-  // a missed throw passes the turn to the opponent
+  // a missed throw keeps the turn, only the clock keeps running
   white.send({ type: 'throw', from: 56, vx: 0, vy: -16 });
   const missed = await white.next(
     stateWith((state) => state.last !== null && state.last.from === 56 && state.last.to === null),
   );
-  check(missed.turn === 'b', 'a miss hands the turn to black');
+  check(missed.turn === 'w', 'a miss keeps the turn');
   check(
-    String(missed.fen).startsWith('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR b'),
+    String(missed.fen).startsWith('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR w'),
     `a miss leaves the position alone: ${missed.fen}`,
   );
 
-  // the ticket is a seat pass: a reconnect replaces the old socket
+  // white moves so the reconnect test below has a black turn to play in
+  white.send({ type: 'drop', from: 51, to: 35 });
+  const d4 = await white.next(stateWith((state) => state.last !== null && state.last.from === 51));
+  check(d4.turn === 'b', 'white can move after a miss');
+
+  // a live socket keeps its seat: a second one with the same ticket is refused
+  const conflict = await connectSeat(id, 'b');
+  const refused = await conflict.next(byType('error'));
+  check(refused.fatal === true, `a live seat refuses a second socket: ${refused.message}`);
+  conflict.close();
+
+  // once the socket is gone, the ticket claims the seat again
+  black.close();
+  await sleep(300);
   const blackAgain = await connectSeat(id, 'b');
   const againWelcome = await blackAgain.next(byType('welcome'));
   check(againWelcome.seat === 'b', 'reconnecting with the same ticket keeps the seat');
   blackAgain.send({ type: 'drop', from: 6, to: 21 });
   const moved = await blackAgain.next(stateWith((state) => state.last !== null && state.last.from === 6));
   check(moved.last.to === 21, 'the new socket plays the seat');
-  black.send({ type: 'drop', from: 5, to: 21 });
-  const displaced = await black.next(byType('error'));
-  check(
-    displaced.message === 'Dieser Sitz ist woanders verbunden',
-    `the replaced socket is rejected: ${displaced.message}`,
-  );
   blackAgain.close();
 
-  for (const client of [white, black, spectator]) client.close();
+  for (const client of [white, spectator]) client.close();
 
   if (spawned) {
     spawned.kill('SIGTERM');

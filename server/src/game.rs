@@ -141,6 +141,16 @@ impl Game {
     self.inner.lock().unwrap_or_else(|poison| poison.into_inner())
   }
 
+  /// Connection id that currently holds a seat (for the ping probe).
+  pub fn seat_connection(&self, seat: Seat) -> Option<u64> {
+    let inner = self.lock();
+    match seat {
+      Seat::W => inner.seats[0],
+      Seat::B => inner.seats[1],
+      Seat::Spec => None,
+    }
+  }
+
   pub fn subscribe(&self) -> broadcast::Receiver<String> {
     self.tx.subscribe()
   }
@@ -407,8 +417,7 @@ fn throw_into(
       }
     }
     None => {
-      // a miss passes the turn and restarts the clock
-      inner.chess.pass_turn();
+      // a miss keeps the turn: only the clock keeps running
       inner.turn_started = Some(Instant::now());
     }
   }
@@ -565,12 +574,12 @@ mod tests {
   }
 
   #[test]
-  fn a_missed_throw_keeps_the_position_and_passes_the_turn() {
+  fn a_missed_throw_keeps_the_position_and_the_turn() {
     let game = game_with_two_players();
     // a1 straight up hits nothing: the pawn slides past a2/a3 and misses
     game.throw(1, Seat::W, 56, 0.0, -16.0).expect("throw accepted");
     let state = game.state();
-    assert_eq!(state.turn, "b");
+    assert_eq!(state.turn, "w");
     assert_eq!(state.last.as_ref().unwrap().to, None);
     assert!(state.fen.starts_with("rnbqkbnr/pppppppp"));
   }

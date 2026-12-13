@@ -44,7 +44,7 @@ export interface ServerState {
 export type ServerMessage =
   | { type: 'welcome'; seat: ServerSeat; game: string; state: ServerState }
   | ({ type: 'state' } & ServerState)
-  | { type: 'error'; message: string }
+  | { type: 'error'; message: string; fatal?: boolean }
   | { type: 'pong' };
 
 export interface ConnectionHandlers {
@@ -53,6 +53,8 @@ export interface ConnectionHandlers {
   onError(message: string): void;
   onClose(): void;
   onOpen(): void;
+  /** The seat is held by another live socket; do not reconnect. */
+  onFatal?(message: string): void;
 }
 
 /**
@@ -192,7 +194,12 @@ export class Connection {
           this.handlers.onState(message);
           break;
         case 'error':
-          this.handlers.onError(message.message);
+          if (message.fatal) {
+            this.closed = true;
+            this.handlers.onFatal?.(message.message);
+          } else {
+            this.handlers.onError(message.message);
+          }
           break;
         default:
           break;
