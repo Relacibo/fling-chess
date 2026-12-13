@@ -5,6 +5,15 @@
  * one board field, time is seconds; timestamps are milliseconds on the clock of
  * `event.timeStamp` / `performance.now()`):
  *
+ * - `avg` (default): the average cursor velocity over the whole movement —
+ *   from the moment the cursor has left the grab point by `AVG_START_DISTANCE`
+ *   up to the newest sample, at most the last `AVG_WINDOW_MS`. Direction is the
+ *   chord between those two samples. Unlike `legacy` it does not depend on the
+ *   last few frames, so slowing down just before letting go costs less. On the
+ *   first real measurement (218 target throws) it hit 44–48 % vs. 39 % for
+ *   `legacy`, and 38–40 % vs. 32 % with the online limits; the best factor was
+ *   ~1, so the average is used as is.
+ *
  * - `ball` (experiment, switchable): the held piece is a ball on a damped rubber band. The
  *   cursor does not move the piece directly, it moves the *target* the ball is
  *   pulled towards:
@@ -21,8 +30,8 @@
  *   keep the ball moving. Holding still lets the ball settle, so letting go
  *   after a pause is a (nearly) motionless release.
  *
- * - `legacy` (default): a straight line through the pointer samples of the last
- *   110 ms before the release.
+ * - `legacy`: a straight line through the pointer samples of the last 110 ms
+ *   before the release — the model before `avg`.
  *
  * Both models return the velocity *unclamped*: every caller caps it with its own
  * limit (`clampImpulse`, 16 fields/s in the game, 32 on the measure page).
@@ -32,7 +41,23 @@
 import { FLING_MAX_CENTER, FLING_MIN_CENTER, speedOf } from './fling';
 
 /** Which release model computes the impulse. */
-export type ThrowModel = 'ball' | 'legacy';
+export type ThrowModel = 'avg' | 'legacy' | 'ball';
+
+/** All models, in the order the switches show them. */
+export const THROW_MODELS: readonly ThrowModel[] = ['avg', 'legacy', 'ball'];
+
+/** The model the game uses unless a page or the user picks another. */
+export const DEFAULT_THROW_MODEL: ThrowModel = 'avg';
+
+/**
+ * `avg`: the clock starts once the cursor is this far (fields) from where it
+ * grabbed the piece — so holding still before the swipe does not count.
+ */
+export const AVG_START_DISTANCE = 0.05;
+/** `avg`: the average spans at most this many ms before the newest sample. */
+export const AVG_WINDOW_MS = 300;
+/** A resting pointer releases at 0 when its newest sample is older (ms). */
+export const RELEASE_STALE_MS = 80;
 
 /** A point in board fields (0..8, y grows downwards, rank 0 is the top row). */
 export interface Point {
@@ -318,7 +343,7 @@ export interface BallDragOptions {
  */
 export function legacyVelocity(samples: readonly PointerSample[], now: number): ReleaseVelocity {
   const newest = samples.at(-1);
-  if (!newest || now - newest.t > 80) return rest();
+  if (!newest || now - newest.t > RELEASE_STALE_MS) return rest();
   const recent = samples.filter((sample) => now - sample.t <= 110);
   if (recent.length < 2) return rest();
   const first = recent[0];
@@ -327,6 +352,32 @@ export function legacyVelocity(samples: readonly PointerSample[], now: number): 
   if (dt <= 0.008) return rest();
   const vx = (last.x - first.x) / dt;
   const vy = (last.y - first.y) / dt;
+  return { vx, vy, speed: speedOf(vx, vy) };
+}
+
+/**
+ * The `avg` release model: the average velocity of the movement.
+ *
+ * `samples[0]` is the grab point (pointerdown). The average starts at the first
+ * sample at least `AVG_START_DISTANCE` away from it — so a pause before the
+ * swipe is not counted — but at most `AVG_WINDOW_MS` before the newest sample,
+ * and ends at the newest sample. As with `legacy`, a pointer that has rested for
+ * more than `RELEASE_STALE_MS` before `now` releases at 0. Unclamped.
+ */
+export function averageVelocity(samples: readonly PointerSample[], now: number): ReleaseVelocity {
+  const grab = samples[0];
+  const newest = samples.at(-1);
+  if (!grab || !newest || now - newest.t > RELEASE_STALE_MS) return rest();
+  let start = samples.findIndex(
+    (sample) => speedOf(sample.x - grab.x, sample.y - grab.y) >= AVG_START_DISTANCE,
+  );
+  if (start < 0) return rest();
+  while (start < samples.length - 1 && newest.t - samples[start].t > AVG_WINDOW_MS) start += 1;
+  const first = samples[start];
+  const dt = (newest.t - first.t) / 1000;
+  if (dt <= 0.008) return rest();
+  const vx = (newest.x - first.x) / dt;
+  const vy = (newest.y - first.y) / dt;
   return { vx, vy, speed: speedOf(vx, vy) };
 }
 
@@ -350,12 +401,12 @@ export interface ReleaseModel {
   readonly position: Point;
   /**
    * Where the rubber band pulls the piece — the cursor minus the grab offset.
-   * For `legacy` this is the piece position (there is no band).
+   * Without a band (`legacy`, `avg`) this is the piece position (there is no band).
    */
   readonly bandTarget: Point;
-  /** Length of the band in fields (`0` for `legacy`). */
+  /** Length of the band in fields (`0` without a band). */
   bandLength(): number;
-  /** Band force relative to aMax, ≥ 1 = capped (`0` for `legacy`); for checks, not drawing. */
+  /** Band force relative to aMax, ≥ 1 = capped (`0` without a band); for checks, not drawing. */
   tension(): number;
   /** Velocity at the last advanced time, unclamped. */
   readonly velocity: ReleaseVelocity;
@@ -427,16 +478,25 @@ class BallModel implements ReleaseModel {
   }
 }
 
-/** Today's straight line through the last ~110 ms; the piece stays put. */
-class LegacyModel implements ReleaseModel {
-  readonly kind = 'legacy' as const;
+/**
+ * The models that only look at the cursor samples (`legacy`, `avg`); the piece
+ * stays put while held.
+ */
+class PointerModel implements ReleaseModel {
   private readonly samples: PointerSample[] = [];
   private readonly held: Point = { x: 0, y: 0 };
   private readonly maxSamples: number;
+  private readonly estimate: (samples: readonly PointerSample[], now: number) => ReleaseVelocity;
   private now = 0;
 
-  constructor(options: ReleaseModelOptions) {
-    this.maxSamples = options.maxSamples ?? Infinity;
+  constructor(
+    readonly kind: 'legacy' | 'avg',
+    options: ReleaseModelOptions,
+  ) {
+    // `avg` needs the grab point and the whole movement, `maxSamples` only
+    // applies to `legacy` (whose 110 ms window fits in the game's 12 samples)
+    this.maxSamples = kind === 'legacy' ? (options.maxSamples ?? Infinity) : Infinity;
+    this.estimate = kind === 'legacy' ? legacyVelocity : averageVelocity;
   }
 
   grab(t: number, ball: Point, cursor: Point): void {
@@ -465,23 +525,23 @@ class LegacyModel implements ReleaseModel {
     return { x: this.held.x, y: this.held.y };
   }
 
-  /** The legacy model draws no band. */
+  /** Only the ball draws a band. */
   bandLength(): number {
     return 0;
   }
 
-  /** The legacy model draws no band. */
+  /** Only the ball draws a band. */
   tension(): number {
     return 0;
   }
 
   get velocity(): ReleaseVelocity {
-    return legacyVelocity(this.samples, this.now);
+    return this.estimate(this.samples, this.now);
   }
 
   release(t: number): ReleaseVelocity {
     this.now = t;
-    return legacyVelocity(this.samples, this.now);
+    return this.estimate(this.samples, this.now);
   }
 }
 
@@ -490,7 +550,7 @@ export function createReleaseModel(
   kind: ThrowModel,
   options: ReleaseModelOptions = {},
 ): ReleaseModel {
-  return kind === 'ball' ? new BallModel(options) : new LegacyModel(options);
+  return kind === 'ball' ? new BallModel(options) : new PointerModel(kind, options);
 }
 
 /**

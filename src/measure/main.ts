@@ -22,6 +22,8 @@ import {
   ballAMaxFromSlider,
   ballAMaxToSlider,
   createReleaseModel,
+  DEFAULT_THROW_MODEL,
+  THROW_MODELS,
   type ReleaseModel,
   type ThrowModel,
 } from '../ball';
@@ -227,10 +229,10 @@ interface Gesture {
 
 const INTENT_NAME: Record<Intent, string> = { weak: 'weak', medium: 'medium', strong: 'strong' };
 /**
- * The model the live throw uses right now (`ball` in the guided test, the free
- * mode's switch otherwise).
+ * The model the live throw uses right now (`legacy` in the guided test, the
+ * free mode's switch otherwise).
  */
-let throwModel: ThrowModel = 'legacy';
+let throwModel: ThrowModel = DEFAULT_THROW_MODEL;
 let ballTau = BALL_DEFAULT_TAU_MS;
 let ballAMax = BALL_DEFAULT_A_MAX;
 
@@ -245,8 +247,11 @@ const TASK_HINT: Record<Task, () => string> = {
 
 /** Human name of the active release model, for the task hints. */
 function modelName(): string {
-  return throwModel === 'ball'
-    ? `the ball model (rubber band, τ ${ballTau} ms, aMax ${Math.round(ballAMax)} squares/s²)`
+  if (throwModel === 'ball') {
+    return `the ball model (rubber band, τ ${ballTau} ms, aMax ${Math.round(ballAMax)} squares/s²)`;
+  }
+  return throwModel === 'avg'
+    ? 'the average model (average mouse speed of the swipe)'
     : 'the legacy model (mouse speed of the last 0.11 s)';
 }
 
@@ -635,13 +640,15 @@ function paintModel(): void {
   aMaxRowEl.classList.toggle('is-off', !ball);
   modelInfoEl.textContent = ball
     ? `Ball on a rubber band: ω = ${fmt(1000 / ballTau, 1)} 1/s, aMax ${Math.round(ballAMax)} squares/s². The piece follows the cursor with a delay; the throw uses the speed it has at release.`
-    : 'Legacy: a straight line through the mouse samples of the last 0.11 s (as before).';
+    : throwModel === 'avg'
+      ? 'Average: the mouse speed averaged over the swipe (from the first movement, at most the last 0.3 s), direction from its start to its end. The game default.'
+      : 'Legacy: a straight line through the mouse samples of the last 0.11 s (the model before the average).';
 }
 
 for (const button of modelButtons) {
   button.addEventListener('click', () => {
     if (busy || gesture) return;
-    throwModel = button.dataset.model === 'legacy' ? 'legacy' : 'ball';
+    throwModel = THROW_MODELS.find((model) => model === button.dataset.model) ?? DEFAULT_THROW_MODEL;
     saveValue(MODEL_KEY, throwModel);
     paintModel();
   });
@@ -755,7 +762,7 @@ function readModelSettings(): void {
   } catch {
     stored = null;
   }
-  throwModel = stored === 'ball' ? 'ball' : 'legacy';
+  throwModel = THROW_MODELS.find((model) => model === stored) ?? DEFAULT_THROW_MODEL;
   ballTau = storedNumber(TAU_KEY, BALL_TAU_MIN, BALL_TAU_MAX, BALL_DEFAULT_TAU_MS);
   ballAMax = storedNumber(AMAX_KEY, BALL_A_MAX_MIN, BALL_A_MAX_MAX, BALL_DEFAULT_A_MAX);
 }

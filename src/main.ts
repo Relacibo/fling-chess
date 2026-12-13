@@ -5,6 +5,7 @@ import {
   BALL_TAU_MAX,
   BALL_TAU_MIN,
   createReleaseModel,
+  THROW_MODELS,
   type ReleaseModel,
 } from './ball';
 import { Band } from './band';
@@ -96,7 +97,7 @@ const holdLimitInput = document.getElementById('holdLimit') as HTMLInputElement;
 const holdMsInput = document.getElementById('holdMs') as HTMLInputElement;
 const holdOutput = document.getElementById('holdOut') as HTMLOutputElement;
 const holdItem = holdLimitInput.closest('.tray-item') as HTMLElement;
-const ballInput = document.getElementById('ball') as HTMLInputElement;
+const modelSelect = document.getElementById('throwModel') as HTMLSelectElement;
 const ballTauInput = document.getElementById('ballTau') as HTMLInputElement;
 const ballTauOutput = document.getElementById('tauOut') as HTMLOutputElement;
 const ballTauItem = ballTauInput.closest('.tray-item') as HTMLElement;
@@ -958,7 +959,7 @@ function paintControls(): void {
   holdOutput.textContent = `${(config.holdMs / 1000).toFixed(2).replace('.', ',')} s`;
 
   const ball = config.model === 'ball';
-  ballInput.checked = ball;
+  modelSelect.value = config.model;
   ballTauInput.min = String(BALL_TAU_MIN);
   ballTauInput.max = String(BALL_TAU_MAX);
   ballTauInput.value = String(config.ballTau);
@@ -998,8 +999,9 @@ holdMsInput.addEventListener('input', () => {
   if (config.holdLimit) armHold();
 });
 
-ballInput.addEventListener('change', () => {
-  setThrowModel(ballInput.checked ? 'ball' : 'legacy');
+modelSelect.addEventListener('change', () => {
+  const next = THROW_MODELS.find((model) => model === modelSelect.value);
+  if (next) setThrowModel(next);
   clearSelection();
   paintControls();
 });

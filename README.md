@@ -11,7 +11,7 @@ npm run dev      # http://localhost:5173
 npm run build    # typecheck + production build
 npm run perft    # Move-Generator gegen bekannte Perft-Werte prüfen
 npm run flights  # Wurf-Physik gegen fixtures/flights.json prüfen
-npm run ball     # Wurfmodelle (Gummiband + Legacy) prüfen
+npm run ball     # Wurfmodelle (Schnitt, Legacy, Gummiband) prüfen
 npm run measure:eval -- datei.json   # gesammelte Würfe auswerten (siehe Mess-Sandbox)
 ```
 
@@ -40,9 +40,10 @@ wird mit dem Tempo geworfen, das sie beim Loslassen hat (siehe
   und einen Ring dort, wo die Figur liegen bleiben würde. Langsam wischen zeigt
   stattdessen das normale Zielfeld-Highlight (präziser Drop).
 - Wie schnell der Wurf ist, entscheidet das **Wurfmodell**: standardmäßig die
-  Mausgeschwindigkeit der letzten ~110 ms (`legacy`), versuchsweise umschaltbar
-  auf einen Ball, den der Cursor an einem gedämpften Gummiband hinter sich
-  herzieht (`ball`). Die Wurfweite folgt aus Tempo und Reibung.
+  durchschnittliche Mausgeschwindigkeit des Wischs (`avg`), umschaltbar auf die
+  Mausgeschwindigkeit der letzten ~110 ms (`legacy`) oder versuchsweise auf
+  einen Ball, den der Cursor an einem gedämpften Gummiband hinter sich herzieht
+  (`ball`). Die Wurfweite folgt aus Tempo und Reibung.
   Slider **Reibung**: links = Glatteis (fliegt weit), rechts = Beton (bleibt
   kurz).
 - Wo die Figur **zur Ruhe kommt**, wird entschieden: liegt sie innerhalb von
@@ -136,22 +137,34 @@ v  += a·dt;  p += v·dt                             semi-implizites Euler, dt �
   Sandbox-Anzeige des Wischwegs zeigt deshalb im Ball-Modell mindestens 2
   Felder.
 
-**`legacy` (Standard):** eine gerade Linie durch die Mausproben der letzten
-110 ms vor dem Loslassen (ruht der Zeiger länger als 80 ms, ist es 0). Das
-Verhalten ist bitgleich zum alten Code (`npm run ball` prüft das). Der Ball war
+**`avg` (Standard):** die durchschnittliche Geschwindigkeit des Wischs — vom
+ersten Mausprobenpunkt, der mindestens 0,05 Felder vom Anfasspunkt weg ist
+(Stillhalten vorher zählt also nicht), bis zur neuesten Probe, höchstens über
+die letzten 300 ms (`AVG_START_DISTANCE`, `AVG_WINDOW_MS`). Richtung ist die
+Gerade zwischen diesen beiden Punkten. Ruht der Zeiger vor dem Loslassen länger
+als 80 ms, ist es 0 (wie bei `legacy`). Kein Umrechnungsfaktor: Auf der ersten
+echten Messung (218 Ziel-Würfe, `npm run measure:eval`) traf der Schnitt
+44 % statt 39 % (`legacy`), mit den Online-Grenzen 39 % statt 32 %, und der
+beste Faktor lag bei etwa 1. Wer kurz vor dem Loslassen abbremst, verliert
+damit weniger Weite.
+
+**`legacy`:** eine gerade Linie durch die Mausproben der letzten 110 ms vor dem
+Loslassen (ruht der Zeiger länger als 80 ms, ist es 0) — das Modell vor `avg`.
+Das Verhalten ist bitgleich zum alten Code (`npm run ball` prüft das). Der Ball war
 kurz Standard, fühlt sich aber falsch an: Er folgt dem Cursor fast direkt, und
 beim Loslassen springt die Figur zurück aufs Startfeld, weil der Flug dort
 beginnt (offene Punkte in `todo/physik/todo.md`).
 
 | Parameter | Default | Bedeutung |
 | --- | --- | --- |
-| `model` | `legacy` | `legacy` = Mausgeschwindigkeit der letzten 110 ms, `ball` = Gummiband |
+| `model` | `avg` | `avg` = durchschnittliche Mausgeschwindigkeit des Wischs, `legacy` = Mausgeschwindigkeit der letzten 110 ms, `ball` = Gummiband |
 | `tau` | `40` | Zeitkonstante τ des Gummibands in ms (10–200): kleiner = straffer, direkter |
 | `amax` | `300` | Beschleunigungsdeckel in Feldern/s² (20–3000): kleiner = weicher, weitere Würfe brauchen mehr Anlauf |
 
 Gespeichert wird unter `arrowchess:model`, `arrowchess:tau`,
 `arrowchess:amax`; im Prototyp (`/prototype.html`) stehen dafür eine
-Ball-Checkbox und zwei Regler in der Leiste unter dem Brett.
+Auswahl **Wurf** (Schnitt/Legacy/Ball) und zwei Ball-Regler in der Leiste unter
+dem Brett.
 
 ## Config
 
@@ -164,7 +177,7 @@ Alles Weitere steht in `src/config.ts` und lässt sich per URL überschreiben
 | `friction` | `0.5` | Reibung im Schleuder-Modus, `0` = Eis (fliegt weit), `1` = Beton (kurz) |
 | `hold` | `0` | `1` = maximale Haltezeit aktiv |
 | `holdms` | `600` | Haltezeit in ms (100–1500) |
-| `model` | `legacy` | Wurfmodell: `legacy` (Mausgeschwindigkeit) oder `ball` (Gummiband) |
+| `model` | `avg` | Wurfmodell: `avg` (Schnitt), `legacy` (letzte 110 ms) oder `ball` (Gummiband) |
 | `tau` | `40` | Ball-Modell: Zeitkonstante in ms (10–200) |
 | `amax` | `300` | Ball-Modell: Beschleunigungsdeckel in Feldern/s² (20–3000) |
 | `anim` | `0` | `1` = Figur gleitet ins Feld, geschlagene Figur blendet aus |
@@ -175,7 +188,8 @@ Beispiele:
 ```
 ?target=fling&friction=0.2
 ?target=fling&hold=1&holdms=350
-?target=fling&model=ball            # Gummiband-Ball statt Legacy
+?target=fling&model=legacy          # altes Wurfmodell (letzte 110 ms)
+?target=fling&model=ball            # Gummiband-Ball
 ?target=fling&model=ball&tau=25&amax=600   # strafferes Gummiband, mehr Kraft
 ?target=arrow&hints=1&anim=1   # der alte Stand: Pfeil + Hinweise + Animation
 ?fen=r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1
@@ -308,20 +322,22 @@ in der kurzen Pause bis zur nächsten Aufgabe) und in der Statuszeile genannt. D
 pro Modell, wie viele Würfe den Rand berührt haben und wie viele Treffer erst
 über den Rand kamen.
 
-Unter **Wurfmodell** steht der Umschalter Ball/Legacy und, im Ball-Modus, die
+Unter **Wurfmodell** steht der Umschalter Average/Legacy/Ball und, im Ball-Modus, die
 Regler **τ** (10–200 ms) und **Kraft aMax** (20–3000 Felder/s²) — in derselben
 Optik wie die übrigen Regler, gespeichert unter `arrowchess:measure:model`,
 `arrowchess:measure:tau`, `arrowchess:measure:amax`. Der aMax-Regler ist
 **logarithmisch**: 1000 Schritte von 20 bis 3000 Felder/s², jeder Schritt
 derselbe Faktor (≈ 0,5 %), also auch im unteren Bereich fein genug. Im
-geführten Test ist der Block ausgeblendet (dort gilt immer Legacy). Standard im
-freien Modus ist ebenfalls Legacy. Das **sichtbare Gummiband** aus `src/band.ts` erscheint auch hier beim
+geführten Test ist der Block ausgeblendet (dort gilt immer Legacy, damit
+`guided-v3` vergleichbar bleibt). Standard im freien Modus ist wie im Spiel
+`avg`. Das **sichtbare Gummiband** aus `src/band.ts` erscheint auch hier beim
 Halten (Dicke = Wurfstärke relativ zu `MEASURE_MAX_SPEED` = 32 Felder/s, siehe
 [Wurfmodelle](#wurfmodelle)).
 
 Nach dem Loslassen rechnet die Seite den Wurf mit dem eingestellten Modell
-(Standard `legacy`: Mausgeschwindigkeit der letzten 110 ms; `ball`: das Tempo
-des Balls aus `src/ball.ts` beim Loslassen) und animiert ihn mit
+(Standard `avg`: durchschnittliche Mausgeschwindigkeit des Wischs; `legacy`:
+Mausgeschwindigkeit der letzten 110 ms; `ball`: das Tempo des Balls aus
+`src/ball.ts` beim Loslassen) und animiert ihn mit
 derselben Physik wie das Spiel. Die Ruheposition markiert ein kleiner Punkt;
 unter 4 Feldern/s heißt das „zu schwach“ — gespeichert wird der Wurf trotzdem.
 Die Statuszeile zählt den Block (30 Würfe), die Trefferquote im Block und die
@@ -346,6 +362,8 @@ Nachrechnen für alle Modelle:
 | --- | --- |
 | `heute` | Gerade durch die letzten 110 ms vor dem Loslassen — die gemeinsame `legacyVelocity` aus `src/ball.ts`, also exakt das Legacy-Modell, nur die Proben, die das Spiel ohne Coalescing sieht |
 | `online` | wie `heute`, aber losgelassen wie online mit dem **Legacy**-Modell: nach 0,5 Feldern Wischweg oder 250 ms (die Grenzen des Ball-Modells sind 2 Felder / 400 ms, `src/ball.ts`) |
+| `schnitt` | das Standardmodell `avg` (`averageVelocity` aus `src/ball.ts`), losgelassen bei pointerup |
+| `schnitt-on` | wie `schnitt`, aber mit denselben Online-Grenzen wie `online` |
 | `regression` | Kleinste Quadrate über die letzten 60 ms |
 | `peak` | höchste geglättete Geschwindigkeit (gleitendes 30-ms-Fenster) im ganzen Wisch, Richtung vom Start- zum Endpunkt |
 | `ball τ×aMax` | das Gummiband aus `src/ball.ts` (`replayBall`), nachgerechnet für τ ∈ {20, 40, 60, 90} ms × aMax ∈ {150, 300, 600, ∞} |
@@ -576,7 +594,8 @@ Datenbank).
   Fangradius. Genau dieselben Regeln stehen in `server/src/fling.rs`.
 - `src/ball.ts` – die Wurfmodelle als reine, DOM-freie Klasse
   (`BallDrag` = Gummiband mit semi-implizitem Euler in 2-ms-Schritten,
-  `legacyVelocity` = die alte 110-ms-Schätzung, dazu die gemeinsame
+  `averageVelocity` = der Schnitt des Wischs (Standard), `legacyVelocity` = die
+  alte 110-ms-Schätzung, dazu die gemeinsame
   `ReleaseModel`-Schnittstelle). Brett, Prototyp, Messseite und die
   Mess-Auswertung benutzen genau diesen Code.
 - `src/online/board.ts` – die Brett-Klasse der Online-Seite; `src/sandbox/main.ts`
@@ -590,8 +609,9 @@ Datenbank).
   Bauernendspiel, Umwandlungsstellung).
 - `scripts/perft.ts` – der Perft-Check.
 - `scripts/ball-check.ts` – prüft die Wurfmodelle: Ruhe, konstantes Tempo,
-  Sprungantwort ohne Überschwingen, `aMax`, Wandklemme und dass `legacy` exakt
-  die alten Zahlen liefert (`npm run ball`).
+  Sprungantwort ohne Überschwingen, `aMax`, Wandklemme, dass `legacy` exakt
+  die alten Zahlen liefert, und `avg` (Pause vorher, Abbremsen am Ende, Ruhe,
+  Fenster) (`npm run ball`).
 - `scripts/measure-eval.ts` – die Offline-Auswertung der Mess-Sandbox: dieselben
   Gesten durch mehrere Wurfmodelle, Trefferquote und Fehler pro Distanz, dazu
   das Ball-Raster über τ und aMax.
@@ -718,8 +738,8 @@ nach **250 ms** (oder am Wischlimit; im Ball-Modell erst nach mindestens
 **400 ms** bzw. **2 Feldern**, siehe [Wurfmodelle](#wurfmodelle)). Klicks und
 langsame Züge bewegen nichts,
 eine Flugbahn-Vorschau gibt es nicht. Den Impuls liefert das eingestellte
-Wurfmodell — online ist das `ball` (siehe [Wurfmodelle](#wurfmodelle),
-umschaltbar mit `?model=legacy`); der Server bekommt nur `vx`/`vy` und rechnet
+Wurfmodell — online ist das `avg` (siehe [Wurfmodelle](#wurfmodelle),
+umschaltbar mit `?model=legacy` oder `?model=ball`); der Server bekommt nur `vx`/`vy` und rechnet
 den Flug selbst, das Protokoll bleibt also unverändert. Die Zug-Hinweise
 (`?hints=1`) gelten auch hier. Der eigene Wurf wird
 sofort lokal animiert, die Bestätigung des Servers holt den Stand danach per
@@ -874,7 +894,7 @@ Sitz hat, bringt sie fremden nichts mehr.
 
 ```bash
 npm run flights          # Wurf-Fixtures in TypeScript
-npm run ball             # Gummiband + Legacy-Modell (Ruhe, Tempo, aMax, Wand, Band, Grenzen, alte Werte)
+npm run ball             # Schnitt, Legacy, Gummiband (Ruhe, Tempo, aMax, Wand, Band, Grenzen, alte Werte)
 cargo test --workspace   # Perft, Fixtures, Spiel-Logik, Sessions, Einladungen
 npm run build            # Typecheck + Build aller Seiten
 npm run smoke            # Spielserver: Session, Sitze, Wurf, Fehlwurf, Reconnect

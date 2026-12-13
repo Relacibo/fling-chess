@@ -13,6 +13,11 @@
  *               released at pointerup)
  *   online      like heute, but released where the online page would with the
  *               legacy model: after a 0.5-field swipe or 250 ms after pointerdown
+ *   schnitt     the avg model (the game default): average speed of the swipe
+ *               from the first movement on (`averageVelocity` from
+ *               src/ball.ts), released at pointerup
+ *   schnitt-on  like schnitt, but released where the online page would (same
+ *               limits as `online`)
  *   regression  least squares of x and y over the last 60 ms before the release
  *   peak        highest smoothed speed over any 30 ms window of the swipe,
  *               direction from the down point to the up point
@@ -27,6 +32,7 @@ import { readFileSync } from 'node:fs';
 import {
   BALL_DEFAULT_A_MAX,
   BALL_DEFAULT_TAU_MS,
+  averageVelocity,
   legacyVelocity,
   replayBall,
   type ThrowModel,
@@ -129,11 +135,14 @@ function todayModel(record: StoredThrow): { vx: number; vy: number } {
 const ONLINE_MAX_GESTURE = 0.5;
 const ONLINE_DEADLINE_MS = 250;
 
+type Estimate = (samples: readonly Sample[], now: number) => { vx: number; vy: number };
+
 /**
- * Today's model with the online limits: the piece is released as soon as the
- * swipe path reaches 0.5 fields or 250 ms after pointerdown, whatever comes first.
+ * Releases like the online page: as soon as the swipe path reaches 0.5 fields
+ * or 250 ms after pointerdown, whatever comes first; `estimate` turns the
+ * samples seen until then into the impulse.
  */
-function onlineModel(record: StoredThrow): { vx: number; vy: number } {
+function releasedOnline(record: StoredThrow, estimate: Estimate): { vx: number; vy: number } {
   const samples = gameSamples(record);
   const down = record.down;
   const up = record.up;
@@ -143,13 +152,35 @@ function onlineModel(record: StoredThrow): { vx: number; vy: number } {
   let path = 0;
   for (let i = 1; i < samples.length; i++) {
     const sample = samples[i];
-    if (sample.t > deadline) return sampleVelocity(seen, deadline);
+    if (sample.t > deadline) return estimate(seen, deadline);
     const previous = seen[seen.length - 1];
     path += Math.hypot(sample.x - previous.x, sample.y - previous.y);
     seen.push(sample);
-    if (path >= ONLINE_MAX_GESTURE) return sampleVelocity(seen, sample.t);
+    if (path >= ONLINE_MAX_GESTURE) return estimate(seen, sample.t);
   }
-  return sampleVelocity(seen, Math.min(up.t, deadline));
+  return estimate(seen, Math.min(up.t, deadline));
+}
+
+/** Legacy with the online limits. */
+function onlineModel(record: StoredThrow): { vx: number; vy: number } {
+  return releasedOnline(record, sampleVelocity);
+}
+
+/** `averageVelocity` (src/ball.ts) without the vector's `speed`. */
+function averageOf(samples: readonly Sample[], now: number): { vx: number; vy: number } {
+  const { vx, vy } = averageVelocity(samples, now);
+  return { vx, vy };
+}
+
+/** The avg model (game default) without the online limits: release at pointerup. */
+function averageModel(record: StoredThrow): { vx: number; vy: number } {
+  if (!record.up) return ZERO;
+  return averageOf(gameSamples(record), record.up.t);
+}
+
+/** The avg model with the online limits. */
+function averageOnlineModel(record: StoredThrow): { vx: number; vy: number } {
+  return releasedOnline(record, averageOf);
 }
 
 /** Least squares fit of x(t) and y(t) over the last 60 ms before the release. */
@@ -235,6 +266,8 @@ function ballModel(tauMs: number, aMax: number): Model {
 const MODELS: readonly { name: string; run: Model }[] = [
   { name: 'heute', run: todayModel },
   { name: 'online', run: onlineModel },
+  { name: 'schnitt', run: averageModel },
+  { name: 'schnitt-on', run: averageOnlineModel },
   { name: 'regression', run: regressionModel },
   { name: 'peak', run: peakModel },
 ];

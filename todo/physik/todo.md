@@ -13,6 +13,15 @@ Barriere auch in Issue #2 (dort teilweise überholt, siehe unten).
 ## Wurfmodell
 
 - [ ] Messdaten sammeln (~150 Ziel, ~30 Absicht, 2× Wiederholung) und auswerten.
+- [x] **Schnitt statt Endtempo** (`avg`, Standard seit 13.12.2026): Tempo =
+      Durchschnitt des Wischs ab 0,05 Feldern vom Anfasspunkt, höchstens
+      300 ms, Richtung = Gerade Start→Ende, kein Faktor. Erste Messung
+      (218 Ziel-Würfe, mit Legacy geworfen): 44 % statt 39 %, online 39 % statt
+      32 %, Weitenfehler online −0,16 statt −0,93 Felder. `legacy` und `ball`
+      bleiben umschaltbar.
+  - [ ] Mit mehr Daten und mit Würfen, die mit `avg` geworfen wurden, neu
+        prüfen (die bisherigen Gesten waren an Legacy gewöhnt); dann ggf. den
+        geführten Test auf `avg` umstellen (`guided-v4`).
 - [ ] Tempo robuster messen: `getCoalescedEvents()` im Spiel nutzen
       (`src/online/board.ts`, heute nur 1 Probe pro Frame), Regression oder Peak
       statt erster/letzter Probe der letzten 110 ms.

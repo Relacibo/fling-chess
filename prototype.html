@@ -39,8 +39,15 @@
             <output id="holdOut">0,60 s</output>
           </label>
           <label class="tray-item">
-            <input type="checkbox" id="ball" />
-            <span class="tray-label">Ball</span>
+            <span class="tray-label">Wurf</span>
+            <select id="throwModel">
+              <option value="avg">Schnitt</option>
+              <option value="legacy">Legacy</option>
+              <option value="ball">Ball</option>
+            </select>
+          </label>
+          <label class="tray-item">
+            <span class="tray-label">Ball τ</span>
             <input type="range" id="ballTau" min="10" max="200" step="5" value="40" />
             <output id="tauOut">40 ms</output>
           </label>

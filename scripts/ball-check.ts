@@ -1,11 +1,13 @@
 /**
- * Checks the two release models in `src/ball.ts`:
+ * Checks the three release models in `src/ball.ts`:
  *
  * - the rubber band: rest, steady state under a constant cursor speed, a step
  *   response without overshoot (critically damped), the acceleration cap and
  *   the wall clamp while holding;
  * - the legacy model: bit for bit the numbers the three old copies of
- *   `sampleVelocity` produced (the reference implementation lives below).
+ *   `sampleVelocity` produced (the reference implementation lives below);
+ * - the avg model (game default): average from the first movement on, a pause
+ *   before the swipe and a slow-down at the end, rest, window cap.
  *
  *   npm run ball
  */
@@ -19,7 +21,11 @@ import {
   BALL_MIN_DEADLINE_MS,
   BALL_MIN_GESTURE,
   BALL_SUBSTEP,
+  AVG_START_DISTANCE,
+  AVG_WINDOW_MS,
   BallDrag,
+  DEFAULT_THROW_MODEL,
+  averageVelocity,
   ballAMaxFromSlider,
   ballAMaxToSlider,
   createReleaseModel,
@@ -458,8 +464,74 @@ for (const now of [SAMPLES[SAMPLES.length - 1].t, 100, 130, 200]) {
   );
 }
 
+/* ------------------------------------------------------------------ *
+ * avg: average speed of the movement (game default)
+ * ------------------------------------------------------------------ */
+
+{
+  check('avg ist der Standard', DEFAULT_THROW_MODEL === 'avg');
+  const near = (a: number, b: number, eps = 1e-9): boolean => Math.abs(a - b) < eps;
+
+  // constant 8 fields/s along x, sampled every 8 ms for 120 ms
+  const steady = Array.from({ length: 16 }, (_, i) => ({ t: i * 8, x: 2 + 0.064 * i, y: 3 }));
+  const v = averageVelocity(steady, 120);
+  check('avg: konstantes Tempo 8 F/s', near(v.vx, 8, 1e-6) && near(v.vy, 0), `${fmt(v.vx)}, ${fmt(v.vy)}`);
+
+  // 500 ms still on the grab point (no events), then the same swipe: the pause
+  // must not count — the clock starts at the first sample ≥ AVG_START_DISTANCE
+  const paused = [{ t: 0, x: 2, y: 3 }, ...steady.slice(1).map((s) => ({ ...s, t: s.t + 500 }))];
+  const p = averageVelocity(paused, 620);
+  check('avg: Pause vor dem Wisch zählt nicht', near(p.vx, 8, 1e-6), `${fmt(p.vx)}`);
+  check('avg: Startschwelle', near(paused[1].x - paused[0].x, 0.064) && 0.064 >= AVG_START_DISTANCE);
+
+  // fast swipe that slows down sharply in the last frames: legacy sees the slow
+  // end, avg the whole swipe
+  const braking = [
+    { t: 0, x: 0, y: 0 },
+    { t: 10, x: 0.15, y: 0 },
+    { t: 20, x: 0.3, y: 0 },
+    { t: 30, x: 0.45, y: 0 },
+    { t: 40, x: 0.6, y: 0 },
+    { t: 120, x: 0.62, y: 0 },
+    { t: 140, x: 0.625, y: 0 },
+  ];
+  const a = averageVelocity(braking, 140);
+  const l = legacyVelocity(braking, 140);
+  check('avg: Abbremsen am Ende kostet weniger als bei legacy', a.speed > l.speed * 2, `avg ${fmt(a.speed)}, legacy ${fmt(l.speed)}`);
+  check('avg: Wert beim Abbremsen', near(a.vx, (0.625 - 0.15) / 0.13, 1e-9), `${fmt(a.vx)}`);
+
+  // direction = chord from the first moving sample to the newest one
+  const diag = [{ t: 0, x: 4, y: 4 }, { t: 10, x: 4.1, y: 3.9 }, { t: 60, x: 4.6, y: 3.4 }];
+  const d = averageVelocity(diag, 60);
+  check('avg: Richtung diagonal', near(d.vx, 10, 1e-6) && near(d.vy, -10, 1e-6), `${fmt(d.vx)}, ${fmt(d.vy)}`);
+
+  // rest: never left the grab point, a resting pointer, too short
+  check('avg: nie bewegt = 0', averageVelocity([{ t: 0, x: 1, y: 1 }, { t: 50, x: 1.02, y: 1 }], 50).speed === 0);
+  check('avg: ruhender Zeiger = 0', averageVelocity(steady, 120 + 81).speed === 0);
+  check('avg: zu kurz = 0', averageVelocity([{ t: 0, x: 1, y: 1 }, { t: 4, x: 1.2, y: 1 }], 4).speed === 0);
+  check('avg: leer = 0', averageVelocity([], 0).speed === 0);
+
+  // a long drag only counts the last AVG_WINDOW_MS
+  const long = [
+    { t: 0, x: 0, y: 0 },
+    { t: 10, x: 0.1, y: 0 },
+    { t: 1000, x: 0.2, y: 0 },
+    { t: 1000 + AVG_WINDOW_MS, x: 3.2, y: 0 },
+  ];
+  const w = averageVelocity(long, 1000 + AVG_WINDOW_MS);
+  check('avg: Fenster begrenzt', near(w.vx, 3 / (AVG_WINDOW_MS / 1000), 1e-6), `${fmt(w.vx)}`);
+
+  // the model ignores maxSamples (it needs the grab point) and gives the same
+  const model = createReleaseModel('avg', { maxSamples: 2 });
+  model.grab(steady[0].t, { x: 2.5, y: 3.5 }, steady[0]);
+  for (const sample of steady.slice(1)) model.pull(sample.t, sample);
+  const m = model.release(120);
+  check('avg-Modell = averageVelocity, trotz maxSamples', near(m.vx, v.vx) && near(m.vy, v.vy), `${fmt(m.vx)}`);
+  check('avg-Modell: Figur bleibt stehen, kein Band', model.position.x === 2.5 && model.bandLength() === 0);
+}
+
 if (failures > 0) {
   console.error(`${failures} ball check(s) failed`);
   process.exit(1);
 }
-console.log('ball ok (rubber band + legacy release model)');
+console.log('ball ok (rubber band + legacy + avg release model)');
