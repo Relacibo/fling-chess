@@ -553,6 +553,27 @@ function placeOn(el: HTMLElement, square: number): void {
   el.style.transform = `translate(${fileOf(square) * 100}%, ${rankOf(square) * 100}%)`;
 }
 
+/** Last pointer position seen on the board, so a redraw can repaint the cursor. */
+const lastPointer = { x: 0, y: 0 };
+
+/**
+ * Hand cursor over the piece you may grab, grabbing while a drag is active —
+ * same feedback as the board on the online page.
+ */
+function updateCursor(clientX: number, clientY: number): void {
+  lastPointer.x = clientX;
+  lastPointer.y = clientY;
+  let cursor = 'default';
+  if (gesture) {
+    cursor = 'grabbing';
+  } else if (!busy) {
+    refreshRect();
+    const { x, y } = boardUnits(clientX, clientY);
+    if (squareAtUnit(x, y) === current.from) cursor = 'grab';
+  }
+  boardEl.style.cursor = cursor;
+}
+
 /* ------------------------------------------------------------------ *
  * today's release model — exactly `sampleVelocity` from src/online/board.ts
  * ------------------------------------------------------------------ */
@@ -606,6 +627,7 @@ function prepareNext(): void {
   pieceEl.classList.remove('airborne', 'ghost', 'is-held');
   paintBoard();
   paintStats();
+  updateCursor(lastPointer.x, lastPointer.y);
 }
 
 function taskLabel(): string {
@@ -863,6 +885,7 @@ function finishThrow(g: Gesture, up: Sample): void {
       if (GUIDED && afterGuidedThrow()) return; // a pause screen holds the board
       prepareNext();
       busy = false;
+      updateCursor(lastPointer.x, lastPointer.y);
     }, NEXT_DELAY);
   });
 }
@@ -896,9 +919,11 @@ boardEl.addEventListener('pointerdown', (event) => {
   pieceEl.classList.add('ghost', 'is-held');
   squareEls[current.from].classList.add('origin');
   clearMarks();
+  updateCursor(event.clientX, event.clientY);
 });
 
 boardEl.addEventListener('pointermove', (event) => {
+  updateCursor(event.clientX, event.clientY);
   const active = gesture;
   if (!active || active.pointerId !== event.pointerId) return;
   // every coalesced sample, not just the throttled frame position
@@ -926,9 +951,11 @@ boardEl.addEventListener('pointerup', (event) => {
     squareEls[current.from].classList.remove('origin');
     lastResultEl.dataset.state = 'idle';
     lastResultEl.textContent = 'kein Wurf – bitte ziehen';
+    updateCursor(event.clientX, event.clientY);
     return;
   }
   finishThrow(active, up);
+  updateCursor(event.clientX, event.clientY);
 });
 
 boardEl.addEventListener('pointercancel', () => {
@@ -938,6 +965,11 @@ boardEl.addEventListener('pointercancel', () => {
   if (active) squareEls[active.job.from].classList.remove('origin');
   lastResultEl.dataset.state = 'idle';
   lastResultEl.textContent = 'abgebrochen';
+  updateCursor(lastPointer.x, lastPointer.y);
+});
+
+boardEl.addEventListener('pointerleave', () => {
+  if (!gesture) boardEl.style.cursor = 'default';
 });
 
 window.addEventListener('resize', applyScale);
@@ -1106,6 +1138,7 @@ function startSection(): void {
   prepareNext();
   paintGuide();
   busy = false;
+  updateCursor(lastPointer.x, lastPointer.y);
 }
 
 function showEnd(): void {
