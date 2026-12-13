@@ -532,7 +532,9 @@ fn throw_into(
       }
     }
     None => {
-      // a miss keeps the turn: only the clock keeps running
+      // a miss keeps the turn, but the throw is reset: the barrier goes away
+      // and the defender may draw a new one for the next attempt
+      inner.barrier = None;
       inner.turn_started = Some(Instant::now());
     }
   }
@@ -858,6 +860,27 @@ mod tests {
     for barrier in bad {
       assert!(game.set_barrier(2, Seat::B, barrier).is_err(), "{barrier:?}");
     }
+  }
+
+  #[test]
+  fn a_missed_throw_resets_the_barrier() {
+    let game = game_with_two_players();
+    let edge = Barrier {
+      x1: 3.0,
+      y1: 3.0,
+      x2: 4.0,
+      y2: 3.0,
+    };
+    game.set_barrier(2, Seat::B, edge).expect("barrier");
+    // a1 thrown straight up hits nothing: the throw is reset
+    game.throw(1, Seat::W, 56, 0.0, -16.0).expect("throw");
+    let state = game.state();
+    assert_eq!(state.turn, "w", "the turn stays");
+    assert!(state.barrier.is_none(), "the barrier is reset with the throw");
+
+    // the defender may draw again for the next attempt
+    game.set_barrier(2, Seat::B, edge).expect("new barrier");
+    assert!(game.state().barrier.is_some());
   }
 
   #[test]

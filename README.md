@@ -302,7 +302,9 @@ dieselbe Bahn rechnen:
   Gegner erst beim Loslassen. Ein Wurf prallt daran ab, ohne Geschwindigkeit zu
   verlieren (der Geschwindigkeitsvektor wird negiert). Pro gegnerischem Zug
   gibt es eine Barriere; neu ziehen ersetzt sie. Sie verschwindet, sobald der
-  Zug ausgeführt ist (nicht bei einem Fehlwurf).
+  Zug ausgeführt ist — auch wenn der Wurf danebengeht (dann wird der Wurf
+  zurückgesetzt und der Verteidiger darf sie für den nächsten Versuch neu
+  ziehen).
 - **Beförderung wie bei Lichess.** Erreicht ein Bauer die letzte Reihe, wartet
   der Zug: Auf dem Zielfeld erscheint die Auswahl Dame/Turm/Läufer/Springer,
   erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
