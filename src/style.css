@@ -975,3 +975,183 @@ button:active {
   color: #1b1d21;
   text-shadow: 0 0 2px rgba(255, 255, 255, 0.35);
 }
+
+/* ------------------------------------------------------------------ *
+ * online game: board fills the height, clocks right, buttons left
+ * ------------------------------------------------------------------ */
+
+html.online {
+  --side-left: 11rem;
+  --side-right: 10.5rem;
+  --board: min(
+    calc(100dvh - 1.2rem),
+    calc(100vw - var(--side-left) - var(--side-right) - 3.4rem)
+  );
+}
+
+html.online .app {
+  min-height: 100dvh;
+  padding: 0.6rem;
+  place-content: center;
+}
+
+html.online .frame {
+  width: calc(var(--board) + var(--side-left) + var(--side-right) + 2rem);
+  height: var(--board);
+  grid-template-columns: var(--side-left) minmax(0, 1fr) var(--side-right);
+  align-items: stretch;
+  gap: 1rem;
+}
+
+.side-left {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  min-width: 0;
+  font-size: 0.8rem;
+}
+
+.side-left .status {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.25rem;
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.side-left .actions,
+.side-left .after-game {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  width: 100%;
+}
+
+.side-left .actions[hidden],
+.side-left .after-game[hidden] {
+  display: none;
+}
+
+.side-left button {
+  width: 100%;
+}
+
+.side-left .tray-item {
+  white-space: normal;
+  line-height: 1.35;
+}
+
+.side-left .tray-item.is-error {
+  order: 10;
+}
+
+.board-wrap {
+  min-width: 0;
+  display: grid;
+  place-items: center;
+}
+
+.side-right {
+  min-width: 0;
+}
+
+html.online .clocks {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  height: 100%;
+  gap: 0.5rem;
+}
+
+html.online .clocks .clock {
+  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.1rem;
+  padding: 0.5rem 0.7rem;
+}
+
+html.online .frame .clocks .clock[data-color='b'] {
+  order: 0;
+}
+
+html.online .frame .clocks .clock[data-color='w'] {
+  order: 2;
+}
+
+html.online .frame.is-black .clocks .clock[data-color='w'] {
+  order: 0;
+}
+
+html.online .frame.is-black .clocks .clock[data-color='b'] {
+  order: 2;
+}
+
+html.online .clocks .clock-time {
+  font-size: 1.6rem;
+  letter-spacing: 0.01em;
+}
+
+html.online .clocks .clock-name {
+  font-size: 0.7rem;
+}
+
+@media (max-width: 860px) {
+  html.online {
+    --board: min(calc(100vw - 1.2rem), calc(100dvh - 14rem));
+  }
+
+  html.online .frame {
+    width: var(--board);
+    height: auto;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 0.5rem;
+  }
+
+  /* the clocks become single bars around the board: opponent above, own below */
+  html.online .side-right,
+  html.online .clocks {
+    display: contents;
+  }
+
+  html.online .clocks .clock-name {
+    display: inline;
+  }
+
+  html.online .frame .clocks .clock {
+    order: 0;
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.3rem 0.6rem;
+  }
+
+  html.online .frame .clocks .clock[data-color='b'] {
+    order: 0;
+  }
+
+  html.online .frame .clocks .clock[data-color='w'] {
+    order: 2;
+  }
+
+  html.online .frame.is-black .clocks .clock[data-color='w'] {
+    order: 0;
+  }
+
+  html.online .frame.is-black .clocks .clock[data-color='b'] {
+    order: 2;
+  }
+
+  html.online .clocks .clock-time {
+    font-size: 1.2rem;
+  }
+
+  .board-wrap {
+    order: 1;
+  }
+
+  .side-left {
+    order: 3;
+  }
+}

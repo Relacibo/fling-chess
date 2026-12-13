@@ -62,7 +62,31 @@ const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
 const TICKET_PREFIX = 'fling:ws:';
 const TICKET_LAST = 'fling:last';
 const TICKET_TAB = 'fling:tab';
+const TAB_ID_KEY = 'fling:tab-id';
 const ticketKey = (id: string, seat: 'w' | 'b'): string => `${TICKET_PREFIX}${id}:${seat}`;
+
+/** Stable id for this tab: the server lets the same tab replace its old socket. */
+function tabId(): string {
+  try {
+    let value = sessionStorage.getItem(TAB_ID_KEY);
+    if (!value) {
+      value =
+        typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `t${Math.random().toString(36).slice(2)}`;
+      sessionStorage.setItem(TAB_ID_KEY, value);
+    }
+    return value;
+  } catch {
+    return '';
+  }
+}
+
+function withTabId(url: string): string {
+  const sid = tabId();
+  if (!sid) return url;
+  return `${url}${url.includes('?') ? '&' : '?'}sid=${encodeURIComponent(sid)}`;
+}
 
 interface TicketInfo {
   seat: 'w' | 'b';
@@ -206,6 +230,15 @@ function startChallenge(): void {
 }
 
 function startQueue(): void {
+  // Queueing means leaving the current game: free the seat and show the lobby.
+  connection?.close();
+  connection = null;
+  activeUrl = '';
+  fatal = false;
+  gameEl.hidden = true;
+  afterGameEl.hidden = true;
+  lobbyEl.hidden = false;
+  window.history.replaceState(null, '', location.pathname);
   setLobbyBusy(false);
   linkRow.hidden = true;
   lobbyHint.textContent = 'Zufälliger Gegner – beide Seiten bekommen 1:00 Minute.';
@@ -247,7 +280,7 @@ function openGame(game: string, url: string): void {
   document.title = `Arrow Chess – ${game}`;
 
   connection?.close();
-  connection = new Connection(url, {
+  connection = new Connection(withTabId(url), {
     onWelcome,
     onState,
     onError: (message) => {
@@ -313,7 +346,9 @@ forgetButton.addEventListener('click', () => {
 });
 
 newGameEl.addEventListener('click', startChallenge);
-againEl.addEventListener('click', startChallenge);
+againEl.addEventListener('click', () => {
+  connection?.rematch();
+});
 quickGameEl.addEventListener('click', startQueue);
 againQuickEl.addEventListener('click', startQueue);
 cancelQueueEl.addEventListener('click', () => {
@@ -401,6 +436,7 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
   seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
   if (nextState.last) shownTs = nextState.last.ts;
   board.setFlipped(nextSeat === 'b');
+  gameEl.classList.toggle('is-black', nextSeat === 'b');
   state = nextState;
   receivedAt = performance.now();
   board.setPosition(nextState.fen, nextState.last, promotionOverrides(nextState));
@@ -476,6 +512,15 @@ function paintHud(): void {
     statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
   }
   afterGameEl.hidden = state.status !== 'over';
+  // no inviting into a finished game
+  shareEl.hidden = !roomLink || state.status === 'over';
+  if (state.status === 'over') {
+    const votes = state.rematch;
+    const mine = seat === 'spec' ? false : votes[seat];
+    const theirs = seat === 'w' ? votes.b : seat === 'b' ? votes.w : false;
+    againEl.textContent = mine ? 'Warte auf Gegner …' : theirs ? 'Revanche annehmen' : 'Revanche';
+    againEl.disabled = mine || seat === 'spec';
+  }
   paintPromotion();
 
   if (seat !== 'spec') {
@@ -607,11 +652,11 @@ function showError(message: string): void {
 const initialGame = params.get('g');
 if (initialGame) {
   const ticket = params.get('t');
-  const stored = storedGame();
+  // This tab's seat only: a bare ?g= link is a spectator view, the lobby
+  // offers the last game explicitly with "Fortsetzen".
   const url = ticket
     ? `${wsBase()}/ws/${encodeURIComponent(initialGame)}?ticket=${ticket}`
-    : (tabSeatUrl(initialGame) ??
-        (stored?.game === initialGame ? stored.url : `${wsBase()}/ws/${encodeURIComponent(initialGame)}`));
+    : (tabSeatUrl(initialGame) ?? `${wsBase()}/ws/${encodeURIComponent(initialGame)}`);
   openGame(initialGame, url);
 } else {
   lobbyEl.hidden = false;

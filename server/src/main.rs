@@ -45,6 +45,7 @@ use game::{Game, Seat};
 #[derive(Deserialize)]
 struct WsQuery {
   ticket: Option<String>,
+  sid: Option<String>,
 }
 
 /// Shared with the matchmaker. Dev default keeps `cargo run` simple.
@@ -65,7 +66,13 @@ struct App {
   controls: Controls,
 }
 
-type Controls = Arc<Mutex<HashMap<u64, mpsc::UnboundedSender<Control>>>>;
+type Controls = Arc<Mutex<HashMap<u64, SocketControl>>>;
+
+struct SocketControl {
+  tx: mpsc::UnboundedSender<Control>,
+  /// Per-tab id from the client: a reload of the same tab may always take over.
+  sid: Option<String>,
+}
 
 enum Control {
   /// Ping the socket; `true` = it answered (alive), `false` = zombie.
@@ -162,13 +169,14 @@ async fn ws_handler(
       .clone()
   };
   let controls = app.controls.clone();
-  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed, controls))
+  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed, query.sid, controls))
 }
 
 async fn handle_socket(
   socket: WebSocket,
   game: Arc<Game>,
   claimed: Option<Seat>,
+  sid: Option<String>,
   controls: Controls,
 ) {
   let connection = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -178,7 +186,13 @@ async fn handle_socket(
   // holder does not answer a ping (a zombie from a dropped connection).
   if let Some(seat) = claimed {
     if let Some(owner) = game.seat_connection(seat) {
-      if probe_connection(&controls, owner).await {
+      // A reload/navigation of the same tab carries the same sid: replace at once.
+      let same_tab = {
+        let controls = controls.lock().unwrap();
+        let owner_sid = controls.get(&owner).and_then(|entry| entry.sid.clone());
+        matches!((owner_sid, sid.clone()), (Some(a), Some(b)) if a == b)
+      };
+      if !same_tab && probe_connection(&controls, owner).await {
         let text = json!({
           "type": "error",
           "fatal": true,
@@ -195,7 +209,10 @@ async fn handle_socket(
 
   let seat = game.join(connection, claimed);
   let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
-  controls.lock().unwrap().insert(connection, control_tx);
+  controls
+    .lock()
+    .unwrap()
+    .insert(connection, SocketControl { tx: control_tx, sid });
 
   if sender
     .send(Message::Text(game.welcome_json(seat).into()))
@@ -302,7 +319,7 @@ async fn sleep_until_deadline(deadline: Option<TokioInstant>) {
 
 /// Asks the owning socket for a pong. `false` = gone, unreachable or silent.
 async fn probe_connection(controls: &Controls, owner: u64) -> bool {
-  let sender = controls.lock().unwrap().get(&owner).cloned();
+  let sender = controls.lock().unwrap().get(&owner).map(|entry| entry.tx.clone());
   let Some(sender) = sender else {
     return false;
   };
@@ -351,6 +368,10 @@ fn handle_client_message(game: &Game, connection: u64, seat: Seat, value: &Value
       }
       game.promote(connection, seat, kind).err().map(|message| error_json(&message))
     }
+    "rematch" => game
+      .rematch(connection, seat)
+      .err()
+      .map(|message| error_json(&message)),
     "drop" => {
       let from = value.get("from").and_then(Value::as_u64).map(|v| v as usize);
       let to = value.get("to").and_then(Value::as_u64).map(|v| v as usize);
@@ -469,7 +490,10 @@ mod tests {
   async fn probe_reports_a_live_socket() {
     let controls: Controls = Default::default();
     let (tx, mut rx) = mpsc::unbounded_channel();
-    controls.lock().unwrap().insert(8, tx);
+    controls
+      .lock()
+      .unwrap()
+      .insert(8, SocketControl { tx, sid: None });
     tokio::spawn(async move {
       if let Some(Control::PingProbe(reply)) = rx.recv().await {
         let _ = reply.send(true);
@@ -482,7 +506,10 @@ mod tests {
   async fn probe_reports_a_silent_socket_as_dead() {
     let controls: Controls = Default::default();
     let (tx, _rx) = mpsc::unbounded_channel();
-    controls.lock().unwrap().insert(7, tx);
+    controls
+      .lock()
+      .unwrap()
+      .insert(7, SocketControl { tx, sid: None });
     let started = TokioInstant::now();
     assert!(!probe_connection(&controls, 7).await);
     assert!(started.elapsed() >= Duration::from_millis(1500));

@@ -9,7 +9,7 @@
  * nothing answers on the port, and stops it again. Exits non-zero on failure.
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 
 const PORT = Number(process.env.PORT ?? 8099);
@@ -27,7 +27,8 @@ function ticket(game, seat) {
   return `${payload}.${signature}`;
 }
 
-const connectSeat = (game, seat) => connect(`/ws/${game}?ticket=${ticket(game, seat)}`);
+const connectSeat = (game, seat, sid) =>
+  connect(`/ws/${game}?ticket=${ticket(game, seat)}${sid ? `&sid=${sid}` : ''}`);
 
 let failures = 0;
 
@@ -124,9 +125,17 @@ async function main() {
   let spawned = null;
 
   if (!(await serverUp())) {
-    console.log(`No server on ${BASE}, starting cargo run …`);
-    spawned = spawn('cargo', ['run', '--quiet'], {
-      cwd: new URL('../server/', import.meta.url).pathname,
+    console.log(`No server on ${BASE}, starting the game server …`);
+    const root = new URL('..', import.meta.url).pathname;
+    const build = spawnSync('cargo', ['build', '--quiet', '-p', 'arrow-chess-server'], {
+      cwd: root,
+      stdio: 'inherit',
+    });
+    if (build.status !== 0) {
+      console.error('cargo build failed');
+      process.exit(1);
+    }
+    spawned = spawn(`${root}target/debug/arrow-chess-server`, [], {
       env: { ...process.env, PORT: String(PORT), TICKET_SECRET: SECRET },
       stdio: ['ignore', 'ignore', 'inherit'],
     });
@@ -217,13 +226,24 @@ async function main() {
   // once the socket is gone, the ticket claims the seat again
   black.close();
   await sleep(300);
-  const blackAgain = await connectSeat(id, 'b');
+  const blackAgain = await connectSeat(id, 'b', 'tab-reload');
   const againWelcome = await blackAgain.next(byType('welcome'));
   check(againWelcome.seat === 'b', 'reconnecting with the same ticket keeps the seat');
   blackAgain.send({ type: 'drop', from: 6, to: 21 });
   const moved = await blackAgain.next(stateWith((state) => state.last !== null && state.last.from === 6));
   check(moved.last.to === 21, 'the new socket plays the seat');
-  blackAgain.close();
+
+  // the same tab id may replace the live socket at once (a reload)
+  const reloaded = await connectSeat(id, 'b', 'tab-reload');
+  const reloadWelcome = await reloaded.next(byType('welcome'));
+  check(reloadWelcome.seat === 'b', 'the same tab id takes the seat over');
+  blackAgain.send({ type: 'drop', from: 5, to: 21 });
+  const kicked = await blackAgain.next(byType('error'));
+  check(
+    kicked.message === 'Dieser Sitz ist woanders verbunden',
+    `the old socket is rejected: ${kicked.message}`,
+  );
+  reloaded.close();
 
   for (const client of [white, spectator]) client.close();
 

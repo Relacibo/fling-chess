@@ -5,6 +5,7 @@
  *   client -> server  {"type":"throw","from":<sq>,"vx":<f>,"vy":<f>}
  *                     {"type":"drop","from":<sq>,"to":<sq>}
  *                     {"type":"promote","piece":"q"|"r"|"b"|"n"}
+ *                     {"type":"rematch"}
  *                     {"type":"ping"}
  *   server -> client  {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
  *                     {"type":"state", ...}
@@ -39,6 +40,8 @@ export interface ServerState {
   clock: { w: number; b: number };
   last: ServerLast | null;
   promotion: ServerPromotion | null;
+  /** Both sides must agree before the game restarts. */
+  rematch: { w: boolean; b: boolean };
 }
 
 export type ServerMessage =
@@ -246,6 +249,11 @@ export class Connection {
   /** Picks the piece after a pawn reached the last rank. */
   promote(piece: 'q' | 'r' | 'b' | 'n'): boolean {
     return this.send({ type: 'promote', piece });
+  }
+
+  /** Votes for a rematch after the game ended. */
+  rematch(): boolean {
+    return this.send({ type: 'rematch' });
   }
 
   ping(): boolean {

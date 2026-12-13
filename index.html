@@ -10,7 +10,7 @@
   <body>
     <main class="app">
       <div class="frame" id="game" hidden>
-        <header class="bar">
+        <aside class="side side-left">
           <div class="status">
             <span class="turn" id="turn"></span>
             <span id="statusText">Verbinde …</span>
@@ -19,30 +19,30 @@
             <button type="button" id="share" hidden>Link kopieren</button>
             <button type="button" id="lobbyButton">Lobby</button>
           </div>
-        </header>
-
-        <div class="clocks">
-          <div class="clock" id="clockB" data-color="b">
-            <span class="clock-name">Schwarz</span>
-            <span class="clock-time">1:00</span>
+          <div class="after-game" id="afterGame" hidden>
+            <button type="button" id="again">Revanche</button>
+            <button type="button" id="againQuick">Zufälliger Gegner</button>
           </div>
-          <div class="clock" id="clockW" data-color="w">
-            <span class="clock-name">Weiß</span>
-            <span class="clock-time">1:00</span>
-          </div>
-        </div>
-
-        <div class="board" id="board"></div>
-
-        <div class="tray" id="tray">
           <span class="tray-item" id="seatText">Du schaust zu</span>
           <span class="tray-item is-error" id="errorText"></span>
+        </aside>
+
+        <div class="board-wrap">
+          <div class="board" id="board"></div>
         </div>
 
-        <div class="after-game" id="afterGame" hidden>
-          <button type="button" id="again">Neues Spiel</button>
-          <button type="button" id="againQuick">Zufälliger Gegner</button>
-        </div>
+        <aside class="side side-right">
+          <div class="clocks" id="clocks">
+            <div class="clock" id="clockB" data-color="b">
+              <span class="clock-name">Schwarz</span>
+              <span class="clock-time">1:00</span>
+            </div>
+            <div class="clock" id="clockW" data-color="w">
+              <span class="clock-name">Weiß</span>
+              <span class="clock-time">1:00</span>
+            </div>
+          </div>
+        </aside>
       </div>
 
       <section class="lobby" id="lobby" hidden>

@@ -61,6 +61,13 @@ pub struct Clock {
   pub b: i64,
 }
 
+/// Who already asked for a rematch after the game ended.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Rematch {
+  pub w: bool,
+  pub b: bool,
+}
+
 /// A pawn landed on the last rank: the move waits for the piece the player
 /// picked. `fen` still shows the pawn on `from` until the choice arrives.
 #[derive(Clone, Debug, Serialize)]
@@ -79,6 +86,7 @@ pub struct State {
   pub clock: Clock,
   pub last: Option<Last>,
   pub promotion: Option<Pending>,
+  pub rematch: Rematch,
 }
 
 pub struct Inner {
@@ -89,6 +97,8 @@ pub struct Inner {
   turn_started: Option<Instant>,
   last: Option<Last>,
   promotion: Option<Pending>,
+  /// Both sides must agree before the game restarts.
+  rematch: [bool; 2],
   /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
   /// A seat counts as taken once somebody connected with its ticket, even if
@@ -131,6 +141,7 @@ impl Game {
         turn_started: None,
         last: None,
         promotion: None,
+        rematch: [false, false],
         seats: [None, None],
         joined: [false, false],
       }),
@@ -243,6 +254,17 @@ impl Game {
     result
   }
 
+  /// Votes for a rematch. Both seats must vote; then the game restarts in
+  /// place (same seats, same game id, colours stay).
+  pub fn rematch(&self, connection: u64, seat: Seat) -> Result<(), String> {
+    let result = {
+      let mut inner = self.lock();
+      inner.vote_rematch(connection, seat)
+    };
+    self.broadcast();
+    result
+  }
+
   /// Picks the promotion piece after a pawn reached the last rank.
   pub fn promote(&self, connection: u64, seat: Seat, kind: PieceKind) -> Result<(), String> {
     let result = {
@@ -296,6 +318,10 @@ impl Inner {
       },
       last: self.last.clone(),
       promotion: self.promotion.clone(),
+      rematch: Rematch {
+        w: self.rematch[0],
+        b: self.rematch[1],
+      },
     }
   }
 
@@ -320,6 +346,36 @@ impl Inner {
       return Err("Du bist nicht am Zug".to_string());
     }
     Ok(())
+  }
+
+  fn vote_rematch(&mut self, connection: u64, seat: Seat) -> Result<(), String> {
+    let Some(color) = seat.color() else {
+      return Err("Zuschauer können keine Revanche fordern".to_string());
+    };
+    let index = if color == Color::White { 0 } else { 1 };
+    if self.seats[index] != Some(connection) {
+      return Err("Dieser Sitz ist woanders verbunden".to_string());
+    }
+    if self.status != Status::Over {
+      return Err("Die Partie läuft noch".to_string());
+    }
+    self.rematch[index] = true;
+    if self.rematch[0] && self.rematch[1] {
+      self.reset_for_rematch();
+    }
+    Ok(())
+  }
+
+  /// Fresh position, fresh clocks, same seats — a rematch without a link.
+  fn reset_for_rematch(&mut self) {
+    self.chess = Chess::default();
+    self.status = Status::Playing;
+    self.result = None;
+    self.clocks = [CLOCK_MS, CLOCK_MS];
+    self.turn_started = Some(Instant::now());
+    self.last = None;
+    self.promotion = None;
+    self.rematch = [false, false];
   }
 
   /// Subtracts the time since the last message from the side to move.
@@ -666,6 +722,40 @@ mod tests {
     assert_eq!(state.status, Status::Over);
     assert_eq!(state.result.as_deref(), Some("1-0"));
     assert!(!state.fen.contains('k'), "{}", state.fen);
+  }
+
+  #[test]
+  fn a_rematch_needs_both_sides_and_restarts_the_game() {
+    let game = game_with_two_players();
+    {
+      let mut inner = game.lock();
+      inner.chess = Chess::from_fen("7k/8/8/8/8/8/8/Q6K w - - 0 1").unwrap();
+    }
+    game.drop(1, Seat::W, 56, 7).expect("Qxh8");
+    assert_eq!(game.state().status, Status::Over);
+
+    assert!(game.rematch(1, Seat::W).is_ok());
+    let waiting = game.state();
+    assert_eq!(waiting.status, Status::Over, "one vote is not enough");
+    assert!(waiting.rematch.w && !waiting.rematch.b);
+
+    assert!(game.rematch(2, Seat::B).is_ok());
+    let state = game.state();
+    assert_eq!(state.status, Status::Playing);
+    assert_eq!(state.result, None);
+    assert_eq!(state.turn, "w");
+    assert_eq!(state.clock.w, CLOCK_MS);
+    assert!(state.fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"));
+    assert!(!state.rematch.w && !state.rematch.b);
+  }
+
+  #[test]
+  fn a_rematch_is_refused_while_the_game_runs() {
+    let game = game_with_two_players();
+    assert_eq!(
+      game.rematch(1, Seat::W).unwrap_err(),
+      "Die Partie läuft noch"
+    );
   }
 
   #[test]

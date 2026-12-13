@@ -10,7 +10,7 @@
  *   node scripts/mm-smoke.mjs
  */
 
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 
 const GAME_PORT = 8097;
 const MM_PORT = 8096;
@@ -95,13 +95,21 @@ async function main() {
     INTERNAL_SECRET: 'mm-smoke-internal',
     ALLOWED_ORIGINS: 'https://relacibo.github.io',
   };
-  const game = spawn('cargo', ['run', '--quiet', '-p', 'arrow-chess-server'], {
-    cwd: new URL('..', import.meta.url).pathname,
+  const root = new URL('..', import.meta.url).pathname;
+  const build = spawnSync(
+    'cargo',
+    ['build', '--quiet', '-p', 'arrow-chess-server', '-p', 'fling-matchmaker'],
+    { cwd: root, stdio: 'inherit' },
+  );
+  if (build.status !== 0) {
+    console.error('cargo build failed');
+    process.exit(1);
+  }
+  const game = spawn(`${root}target/debug/arrow-chess-server`, [], {
     env: { ...env, PORT: String(GAME_PORT) },
     stdio: ['ignore', 'ignore', 'inherit'],
   });
-  const mm = spawn('cargo', ['run', '--quiet', '-p', 'fling-matchmaker'], {
-    cwd: new URL('..', import.meta.url).pathname,
+  const mm = spawn(`${root}target/debug/fling-matchmaker`, [], {
     env: {
       ...env,
       PORT: String(MM_PORT),
