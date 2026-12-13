@@ -16,11 +16,16 @@ name = "arrow-chess-server"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "base64 0.22.1",
  "fling-protocol",
  "futures-util",
+ "hmac",
+ "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
+ "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",

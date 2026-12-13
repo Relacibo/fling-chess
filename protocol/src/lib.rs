@@ -59,6 +59,17 @@ fn mac(secret: &[u8], payload: &[u8]) -> Hmac<Sha256> {
   mac
 }
 
+/// Checks the envelope (`payload.signature`) and the signature, then parses the
+/// payload. Expiry and kind are up to the caller.
+fn verify_signed<T: serde::de::DeserializeOwned>(secret: &[u8], value: &str) -> Option<T> {
+  let (payload, signature) = value.split_once('.')?;
+  let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
+  mac(secret, payload.as_bytes())
+    .verify_slice(&signature)
+    .ok()?;
+  serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
+}
+
 /// `base64url(payload).base64url(hmac)`.
 pub fn sign(secret: &[u8], ticket: &Ticket) -> String {
   let json = serde_json::to_vec(ticket).expect("ticket serialises");
@@ -69,16 +80,47 @@ pub fn sign(secret: &[u8], ticket: &Ticket) -> String {
 
 /// Verifies signature and expiry. Returns `None` for anything malformed.
 pub fn verify(secret: &[u8], value: &str) -> Option<Ticket> {
-  let (payload, signature) = value.split_once('.')?;
-  let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
-  mac(secret, payload.as_bytes())
-    .verify_slice(&signature)
-    .ok()?;
-  let ticket: Ticket = serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()?;
+  let ticket: Ticket = verify_signed(secret, value)?;
   if ticket.e < now_secs() {
     return None;
   }
   Some(ticket)
+}
+
+/// Invitation to upload measurement data (`/measure/?invite=<token>`).
+///
+/// Same envelope as a [`Ticket`] — `base64url(payload).base64url(hmac)` — but a
+/// separate payload type and separate functions, so one token can never be
+/// replayed as the other.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MeasureInvite {
+  /// Token kind, always `"measure"`.
+  pub k: String,
+  /// Label of the campaign, max 40 chars.
+  pub n: String,
+  /// Random id, 8 hex chars; also used for the file names on the server.
+  pub i: String,
+  /// Expiry, unix seconds.
+  pub e: u64,
+}
+
+/// The one value `MeasureInvite::k` may have.
+pub const MEASURE_INVITE_KIND: &str = "measure";
+
+pub fn sign_invite(secret: &[u8], invite: &MeasureInvite) -> String {
+  let json = serde_json::to_vec(invite).expect("invite serialises");
+  let payload = URL_SAFE_NO_PAD.encode(json);
+  let signature = mac(secret, payload.as_bytes()).finalize().into_bytes();
+  format!("{payload}.{}", URL_SAFE_NO_PAD.encode(signature))
+}
+
+/// Verifies signature, kind and expiry. Returns `None` for anything malformed.
+pub fn verify_invite(secret: &[u8], value: &str) -> Option<MeasureInvite> {
+  let invite: MeasureInvite = verify_signed(secret, value)?;
+  if invite.k != MEASURE_INVITE_KIND || invite.e < now_secs() {
+    return None;
+  }
+  Some(invite)
 }
 
 #[cfg(test)]
@@ -134,5 +176,68 @@ mod tests {
       },
     );
     assert!(verify(secret, &value).is_none());
+  }
+
+  fn invite() -> MeasureInvite {
+    MeasureInvite {
+      k: MEASURE_INVITE_KIND.to_string(),
+      n: "Wurf-Test".to_string(),
+      i: "0a1b2c3d".to_string(),
+      e: now_secs() + 60,
+    }
+  }
+
+  #[test]
+  fn invite_roundtrip() {
+    let secret = b"secret";
+    let value = sign_invite(secret, &invite());
+    let parsed = verify_invite(secret, &value).expect("valid invite");
+    assert_eq!(parsed.k, MEASURE_INVITE_KIND);
+    assert_eq!(parsed.n, "Wurf-Test");
+    assert_eq!(parsed.i, "0a1b2c3d");
+  }
+
+  #[test]
+  fn expired_invite_is_rejected() {
+    let secret = b"secret";
+    let value = sign_invite(
+      secret,
+      &MeasureInvite {
+        e: now_secs() - 1,
+        ..invite()
+      },
+    );
+    assert!(verify_invite(secret, &value).is_none());
+  }
+
+  #[test]
+  fn invite_with_foreign_signature_is_rejected() {
+    let value = sign_invite(b"one", &invite());
+    assert!(verify_invite(b"two", &value).is_none());
+    let tampered = format!("{}x", value.split_once('.').unwrap().0);
+    assert!(verify_invite(b"one", &tampered).is_none());
+  }
+
+  #[test]
+  fn wrong_invite_kind_is_rejected() {
+    let secret = b"secret";
+    let value = sign_invite(
+      secret,
+      &MeasureInvite {
+        k: "ticket".to_string(),
+        ..invite()
+      },
+    );
+    assert!(verify_invite(secret, &value).is_none());
+  }
+
+  #[test]
+  fn a_ticket_is_not_an_invite() {
+    let secret = b"secret";
+    let value = sign(secret, &ticket());
+    assert!(verify_invite(secret, &value).is_none());
+    // and the other way round
+    let invite_token = sign_invite(secret, &invite());
+    assert!(verify(secret, &invite_token).is_none());
   }
 }

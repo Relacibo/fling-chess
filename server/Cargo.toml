@@ -14,3 +14,15 @@ futures-util = "0.3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 fling-protocol = { path = "../protocol" }
+# signing the admin session cookie and the OAuth state (same crates the
+# protocol crate already uses, so they are in the lock file anyway)
+base64 = "0.22"
+hmac = "0.12"
+sha2 = "0.10"
+# GitHub OAuth and the numeric id behind a username; same version/features as
+# the matchmaker, so the workspace links one copy
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+
+[dev-dependencies]
+# `oneshot` for the router tests in `admin`
+tower = { version = "0.5", features = ["util"] }

@@ -16,6 +16,7 @@
  */
 
 import type { BarrierLine } from '../fling';
+import { API_BASE } from './api';
 
 export type ServerSeat = 'w' | 'b' | 'spec';
 
@@ -77,9 +78,9 @@ export interface ConnectionHandlers {
  *   VITE_API_BASE=https://fling-chess.rcbnet.work
  *   VITE_WS_BASE=wss://fling-chess.rcbnet.work
  *   BASE_URL=/fling-chess/
+ *
+ * `API_BASE` lives in `./api` (the measure page needs it without the socket).
  */
-const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '');
-
 /** Game server websocket base, e.g. `wss://fling-chess.rcbnet.work`. */
 export function wsBase(): string {
   const configured = import.meta.env.VITE_WS_BASE;

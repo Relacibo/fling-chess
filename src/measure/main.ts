@@ -12,6 +12,7 @@
 import '../style.css';
 import './measure.css';
 import { fileOf, rankOf, type Color } from '../chess/engine';
+import { API_BASE } from '../online/api';
 import {
   Flight,
   FLING_MIN_KICK,
@@ -152,6 +153,10 @@ interface Store {
   throws: ThrowRecord[];
   /** Guided test: index of the current part, and whether it was started. */
   guide?: { section: number; started: boolean };
+  /** Invite token from `?invite=` (never part of the export). */
+  invite?: string;
+  /** Server file name of a successful upload (shown instead of the button). */
+  uploaded?: string;
 }
 
 interface Job {
@@ -293,6 +298,8 @@ function readStore(): Store {
       created: typeof parsed.created === 'string' ? parsed.created : fresh.created,
       throws: parsed.throws as ThrowRecord[],
       guide: parsed.guide,
+      invite: typeof parsed.invite === 'string' && parsed.invite ? parsed.invite : undefined,
+      uploaded: typeof parsed.uploaded === 'string' && parsed.uploaded ? parsed.uploaded : undefined,
     };
   } catch {
     return fresh;
@@ -307,6 +314,26 @@ function save(): void {
   } catch {
     // private mode / quota: keep working in memory
   }
+}
+
+/**
+ * Takes `?invite=` out of the address bar: the token lives in the store from
+ * now on, other parameters (like `?free=1`) stay, and the token does not end up
+ * in a history entry, a screenshot or a bookmark.
+ */
+function takeInviteFromUrl(): string | null {
+  const url = new URL(window.location.href);
+  const token = url.searchParams.get('invite')?.trim();
+  if (!token) return null;
+  url.searchParams.delete('invite');
+  window.history.replaceState(null, '', url);
+  return token;
+}
+
+const invitedFromUrl = takeInviteFromUrl();
+if (invitedFromUrl) {
+  store.invite = invitedFromUrl;
+  save();
 }
 
 /* ------------------------------------------------------------------ *
@@ -910,6 +937,7 @@ undoEl.addEventListener('click', () => {
 clearEl.addEventListener('click', () => {
   if (!window.confirm('Alle gespeicherten Würfe löschen?')) return;
   store.throws = [];
+  store.uploaded = undefined;
   store.created = new Date().toISOString();
   save();
   lastResultEl.dataset.state = 'idle';
@@ -932,14 +960,13 @@ function exportName(): string {
   return `measure-${GUIDED ? 'test-' : ''}${slug || 'ohne-name'}-${localDate()}.json`;
 }
 
+/** What the export contains — and exactly what the upload sends. */
+function throwPayload(): Pick<Store, 'version' | 'name' | 'created' | 'throws'> {
+  return { version: store.version, name: store.name, created: store.created, throws: store.throws };
+}
+
 function exportThrows(): void {
-  const payload: Store = {
-    version: 1,
-    name: store.name,
-    created: store.created,
-    throws: store.throws,
-  };
-  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const blob = new Blob([JSON.stringify(throwPayload(), null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const link = document.createElement('a');
   link.href = url;
@@ -1000,20 +1027,27 @@ function paintGuide(): void {
   }
 }
 
+/** A button in the guide column (main button or quiet link style). */
+function screenButton(
+  text: string,
+  className: 'guide-button' | 'guide-link',
+  onClick: () => void,
+): HTMLButtonElement {
+  const el = document.createElement('button');
+  el.type = 'button';
+  el.className = className;
+  el.textContent = text;
+  el.addEventListener('click', onClick);
+  return el;
+}
+
 /** Shows a pause screen (start, between parts, end) instead of the task. */
 function showScreen(html: string, button: string | null, onClick?: () => void): void {
   busy = true;
   guidePlayEl.hidden = true;
   guideScreenEl.hidden = false;
   guideScreenEl.innerHTML = html;
-  if (button && onClick) {
-    const el = document.createElement('button');
-    el.type = 'button';
-    el.className = 'guide-button';
-    el.textContent = button;
-    el.addEventListener('click', onClick);
-    guideScreenEl.append(el);
-  }
+  if (button && onClick) guideScreenEl.append(screenButton(button, 'guide-button', onClick));
 }
 
 function startSection(): void {
@@ -1034,26 +1068,115 @@ function startSection(): void {
 }
 
 function showEnd(): void {
+  const invited = Boolean(store.invite);
   showScreen(
     `<h2>Fertig – danke!</h2>
-     <p>Du hast ${store.throws.length} Würfe gemacht. Lade die Datei herunter und schick sie
-     an die Person, von der du den Link hast.</p>`,
+     <p>Du hast ${store.throws.length} Würfe gemacht. ${
+       invited
+         ? 'Am Ende lädst du das Ergebnis mit einem Klick hoch.'
+         : 'Lade die Datei herunter und schick sie an die Person, von der du den Link hast.'
+     }</p>
+     <p class="guide-upload" id="uploadState" hidden></p>`,
+    null,
+  );
+  const stateEl = guideScreenEl.querySelector<HTMLElement>('#uploadState')!;
+
+  // the download is the only way without an invite, and the fallback after an
+  // upload error — so it always exists, just hidden while the button is enough
+  const download = screenButton(
     'Datei herunterladen',
+    invited ? 'guide-link' : 'guide-button',
     exportThrows,
   );
-  const again = document.createElement('button');
-  again.type = 'button';
-  again.className = 'guide-link';
-  again.textContent = 'Test neu starten (löscht deine Würfe)';
-  again.addEventListener('click', () => {
+  download.hidden = invited;
+
+  if (store.uploaded) {
+    download.hidden = false;
+    stateEl.hidden = false;
+    stateEl.dataset.state = 'ok';
+    stateEl.textContent = `Bereits hochgeladen (${store.uploaded}).`;
+  } else if (invited) {
+    const upload = screenButton('Ergebnis hochladen', 'guide-button', () => {
+      void uploadThrows(upload, download, stateEl);
+    });
+    guideScreenEl.append(upload);
+  }
+  guideScreenEl.append(download);
+
+  const again = screenButton('Test neu starten (löscht deine Würfe)', 'guide-link', () => {
     if (!window.confirm('Alle Würfe dieses Tests löschen und neu anfangen?')) return;
     store.throws = [];
     store.guide = { section: 0, started: false };
+    store.uploaded = undefined;
     store.created = new Date().toISOString();
     save();
     showIntro();
   });
   guideScreenEl.append(again);
+}
+
+/** Turns a failed upload into a sentence the test person understands. */
+function uploadProblem(status: number, detail?: string): string {
+  if (status === 401) return 'Einladungslink ungültig oder abgelaufen.';
+  if (status === 413) return 'Die Datei ist zu groß für den Server.';
+  if (status === 429) return 'Für diesen Link sind schon genug Ergebnisse hochgeladen.';
+  if (status === 503) return 'Der Server nimmt gerade keine Messungen an.';
+  if (status >= 500) return `Der Server hatte ein Problem (${status}).`;
+  if (detail) return `Der Upload wurde abgelehnt (${status}): ${detail}`;
+  return `Der Upload wurde abgelehnt (${status}).`;
+}
+
+/**
+ * Sends the same payload as `exportThrows` to `POST /api/measurements`, with
+ * the invite from the link. On success the file name is remembered, so a reload
+ * shows "Bereits hochgeladen" instead of uploading twice.
+ */
+async function uploadThrows(
+  button: HTMLButtonElement,
+  download: HTMLButtonElement,
+  stateEl: HTMLElement,
+): Promise<void> {
+  const invite = store.invite;
+  if (!invite) return;
+  button.disabled = true;
+  button.textContent = 'wird hochgeladen …';
+  stateEl.hidden = true;
+  stateEl.dataset.state = 'idle';
+  stateEl.textContent = '';
+
+  let problem: string;
+  try {
+    const response = await fetch(`${API_BASE}/api/measurements`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${invite}` },
+      body: JSON.stringify(throwPayload()),
+    });
+    const answer = (await response.json().catch(() => null)) as {
+      ok?: boolean;
+      file?: string;
+      error?: string;
+    } | null;
+    if (response.ok && answer?.file) {
+      store.uploaded = answer.file;
+      save();
+      button.remove();
+      download.hidden = false;
+      stateEl.hidden = false;
+      stateEl.dataset.state = 'ok';
+      stateEl.textContent = 'Hochgeladen – danke!';
+      return;
+    }
+    problem = uploadProblem(response.status, answer?.error);
+  } catch {
+    problem = 'Keine Verbindung zum Server.';
+  }
+
+  button.disabled = false;
+  button.textContent = 'Ergebnis hochladen';
+  download.hidden = false;
+  stateEl.hidden = false;
+  stateEl.dataset.state = 'miss';
+  stateEl.textContent = `${problem} Du kannst die Datei stattdessen herunterladen und schicken.`;
 }
 
 /** After each throw: next part or the end? Returns true when a screen is shown. */
@@ -1082,12 +1205,17 @@ function afterGuidedThrow(): boolean {
 }
 
 function showIntro(): void {
+  const invited = Boolean(store.invite);
   showScreen(
     `<h2>Wurf-Test</h2>
      <p>Hier wird gemessen, wie Menschen eine Schachfigur werfen – damit sich das Werfen im
      Spiel natürlicher anfühlt. Du wirfst eine Dame mit der Maus auf markierte Felder.</p>
      <p>Es gibt ${SECTIONS.length} kurze Teile, zusammen ${TOTAL} Würfe, etwa 10 Minuten.
-     Am Ende lädst du eine Datei herunter und schickst sie zurück.</p>
+     ${
+       invited
+         ? 'Am Ende lädst du das Ergebnis mit einem Klick hoch.'
+         : 'Am Ende lädst du eine Datei herunter und schickst sie zurück.'
+     }</p>
      <p class="guide-small">Gespeichert werden nur die Mausbewegungen auf dem Brett, die
      Brettgröße und der Browser – keine persönlichen Daten außer dem Namen, falls du einen
      angibst. Der Fortschritt bleibt im Browser, du kannst also neu laden.</p>

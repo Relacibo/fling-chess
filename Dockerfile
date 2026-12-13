@@ -18,5 +18,13 @@ RUN apt-get update \
 COPY --from=build /src/target/release/arrow-chess-server /usr/local/bin/arrow-chess-server
 COPY --from=build /src/target/release/fling-matchmaker /usr/local/bin/fling-matchmaker
 ENV PORT=8080
+# Measurement uploads (only with MEASURE_SECRET); /data is a volume, so the
+# JSON files survive a container update.
+ENV MEASURE_DIR=/data/measurements
+# Admin backend data: admins.json and invites.json (same volume).
+ENV ADMIN_DATA=/data/admin
+# Login (GitHub OAuth) comes from the deployment environment:
+#   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET, PUBLIC_BASE_URL
+VOLUME /data
 EXPOSE 8080
 ENTRYPOINT ["arrow-chess-server"]

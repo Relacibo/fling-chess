@@ -316,6 +316,27 @@ html.measure-guided .measure-app .panel {
   background: #6aaeff;
 }
 
+.guide-button:disabled {
+  opacity: 0.6;
+  cursor: default;
+  background: #4f9dff;
+}
+
+/* upload status on the end screen: green when done, amber on an error */
+.guide-screen .guide-upload {
+  margin: 0.2rem 0 0.8rem;
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.guide-upload[data-state='ok'] {
+  color: #9ff0b4;
+}
+
+.guide-upload[data-state='miss'] {
+  color: #ffb0a6;
+}
+
 .guide-link {
   margin-top: 1rem;
   padding: 0;

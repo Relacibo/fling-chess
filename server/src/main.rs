@@ -2,7 +2,10 @@
 //!
 //! * `POST /api/games`        – create a game, returns `{"id": "..."}`
 //! * `GET  /api/games/:id`    – current state of a game
+//! * `POST /api/measurements` – measurement upload with an invite token
 //! * `GET  /ws/:id`           – websocket: first socket white, second black, rest spectators
+//! * `/auth/...`              – GitHub login (session cookie, `next`)
+//! * `/admin/...`             – admin backend on top of that session (see `admin`)
 //!
 //! King capture, no check and no mate: the game ends when a king is missing.
 //! Throws and drops send only the impulse; the flight is recomputed here.
@@ -11,9 +14,14 @@
 //! The server is authoritative for the throw physics: clients send an impulse,
 //! the landing square is recomputed here.
 
+mod admin;
+mod auth;
 mod chess;
+mod env;
 mod fling;
 mod game;
+mod html;
+mod measure;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -22,9 +30,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, State};
-use axum::http::header::HeaderValue;
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
+use axum::http::header::{HeaderValue, AUTHORIZATION};
 use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -39,7 +48,7 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 
 use chess::PieceKind;
-use fling_protocol::{Seat as TicketSeat, verify};
+use fling_protocol::{now_secs, sign_invite, verify, verify_invite, Seat as TicketSeat};
 use game::{Game, Seat};
 
 #[derive(Deserialize)]
@@ -64,6 +73,39 @@ struct App {
   games: Arc<Mutex<HashMap<String, Arc<Game>>>>,
   /// Control channel per live socket, used to ping the owner of a seat.
   controls: Controls,
+  /// `None` = no `MEASURE_SECRET`: measurement uploads answer 503.
+  measure: Option<MeasureUpload>,
+  /// Admin backend; only its store matters here (revoked invites).
+  admin: Option<admin::Admin>,
+}
+
+/// Where measurement uploads go and how they are signed.
+#[derive(Clone)]
+struct MeasureUpload {
+  secret: Vec<u8>,
+  dir: std::path::PathBuf,
+}
+
+impl MeasureUpload {
+  /// Reads `MEASURE_SECRET` / `MEASURE_DIR` and makes sure the directory exists.
+  ///
+  /// No development fallback on purpose: without a secret there is no upload.
+  fn from_env() -> Option<MeasureUpload> {
+    let secret = env::non_empty("MEASURE_SECRET");
+    let Some(secret) = secret else {
+      tracing::warn!("MEASURE_SECRET is unset — measurement uploads are disabled");
+      return None;
+    };
+    let dir = measure::dir_from_env();
+    match std::fs::create_dir_all(&dir) {
+      Ok(()) => tracing::info!("measurement uploads: {}", dir.display()),
+      Err(error) => tracing::warn!("cannot create {}: {error}", dir.display()),
+    }
+    Some(MeasureUpload {
+      secret: secret.into_bytes(),
+      dir,
+    })
+  }
 }
 
 type Controls = Arc<Mutex<HashMap<u64, SocketControl>>>;
@@ -142,6 +184,113 @@ async fn get_game(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
       .into_response(),
     Some(game) => Json(json!({ "id": game.id, "state": game.state() })).into_response(),
   }
+}
+
+/* ------------------------------------------------------------------ *
+ * measurement uploads (only with an invite link)
+ * ------------------------------------------------------------------ */
+
+fn api_error(status: StatusCode, message: &str) -> Response {
+  (status, Json(json!({ "error": message }))).into_response()
+}
+
+/// `POST /api/measurements` with `Authorization: Bearer <invite-token>`.
+///
+/// The body is the frontend's export JSON (`{version, name, created, throws}`);
+/// we only add an `upload` object and write it to `MEASURE_DIR`. Paths never
+/// take anything from the body: the file name is time + invite id + random.
+async fn upload_measurement(
+  State(app): State<App>,
+  headers: HeaderMap,
+  body: Bytes,
+) -> Response {
+  let Some(config) = app.measure.clone() else {
+    return api_error(
+      StatusCode::SERVICE_UNAVAILABLE,
+      "Messungen sind nicht eingerichtet",
+    );
+  };
+  let token = headers
+    .get(AUTHORIZATION)
+    .and_then(|value| value.to_str().ok())
+    .and_then(|value| value.strip_prefix("Bearer "))
+    .map(str::trim);
+  let Some(invite) = token.and_then(|value| verify_invite(&config.secret, value)) else {
+    return api_error(
+      StatusCode::UNAUTHORIZED,
+      "Einladungslink ungültig oder abgelaufen",
+    );
+  };
+  // the id ends up in a file name: only the signed form we hand out is allowed
+  let invite_id = invite.i.to_ascii_lowercase();
+  if invite_id.len() != 8 || !invite_id.chars().all(|c| c.is_ascii_hexdigit()) {
+    return api_error(StatusCode::UNAUTHORIZED, "Einladungslink ungültig");
+  }
+  // an invite the admin backend knows and revoked is worth no more than an
+  // invalid one; unknown ids (minted by an older binary) stay valid
+  if let Some(admin) = app.admin.as_ref() {
+    if admin.revoked(&invite_id).await {
+      return api_error(
+        StatusCode::UNAUTHORIZED,
+        "Dieser Einladungslink wurde zurückgezogen",
+      );
+    }
+  }
+  if body.len() > measure::MAX_UPLOAD_BYTES {
+    return api_error(
+      StatusCode::PAYLOAD_TOO_LARGE,
+      "Die Datei ist zu groß (höchstens 8 MB)",
+    );
+  }
+  let Ok(mut value) = serde_json::from_slice::<Value>(&body) else {
+    return api_error(StatusCode::BAD_REQUEST, "Der Body ist kein gültiges JSON");
+  };
+  if !value.is_object() {
+    return api_error(StatusCode::BAD_REQUEST, "Der Body ist kein JSON-Objekt");
+  }
+  if value.get("version").and_then(Value::as_u64) != Some(1) {
+    return api_error(StatusCode::BAD_REQUEST, "Erwartet wird version 1");
+  }
+  let count = match value.get("throws").and_then(Value::as_array).map(Vec::len) {
+    Some(count) if (1..=measure::MAX_THROWS).contains(&count) => count,
+    _ => {
+      return api_error(
+        StatusCode::BAD_REQUEST,
+        &format!(
+          "throws muss ein Array mit 1 bis {} Einträgen sein",
+          measure::MAX_THROWS
+        ),
+      )
+    }
+  };
+  if measure::uploads_for(&config.dir, &invite_id) >= measure::MAX_UPLOADS {
+    return api_error(
+      StatusCode::TOO_MANY_REQUESTS,
+      "Für diesen Link sind schon genug Ergebnisse hochgeladen",
+    );
+  }
+
+  let received = now_secs();
+  if let Value::Object(map) = &mut value {
+    map.insert(
+      "upload".to_string(),
+      json!({ "invite": invite_id, "label": invite.n, "received": received }),
+    );
+  }
+  let bytes = match serde_json::to_vec_pretty(&value) {
+    Ok(bytes) => bytes,
+    Err(error) => {
+      tracing::warn!("measurement serialisation failed: {error}");
+      return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Schreiben fehlgeschlagen");
+    }
+  };
+  let file = format!("{received}-{invite_id}-{}.json", measure::random_hex(8));
+  if let Err(error) = measure::write_atomically(&config.dir, &file, &bytes) {
+    tracing::warn!("cannot write {}: {error}", config.dir.join(&file).display());
+    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Schreiben fehlgeschlagen");
+  }
+  tracing::info!("measurement {file}: {count} throws, invite {invite_id}");
+  (StatusCode::CREATED, Json(json!({ "ok": true, "file": file }))).into_response()
 }
 
 async fn ws_handler(
@@ -448,8 +597,66 @@ fn cors_layer() -> CorsLayer {
   }
 }
 
+/// `mint-measure-invite <label> [days=30]` — prints token and link, then exits.
+///
+/// Needs `MEASURE_SECRET` (the same the running server has); `MEASURE_LINK_BASE`
+/// only changes the printed link and never touches the signature. The invite is
+/// also written to `invites.json` (with `created_by: 0`) so the admin backend
+/// lists it and can revoke it later.
+async fn mint_measure_invite(args: &[String]) -> ! {
+  let label = args.first().map(|label| label.trim()).filter(|label| !label.is_empty());
+  let Some(label) = label else {
+    eprintln!("Aufruf: arrow-chess-server mint-measure-invite <bezeichnung> [tage=30]");
+    std::process::exit(1);
+  };
+  let days: u64 = match args.get(1) {
+    None => 30,
+    Some(text) => match text.parse::<u64>() {
+      Ok(days) if days > 0 && days <= 365 => days,
+      _ => {
+        eprintln!("Tage müssen eine Zahl zwischen 1 und 365 sein, nicht '{text}'");
+        std::process::exit(1);
+      }
+    },
+  };
+  let Some(secret) = env::non_empty("MEASURE_SECRET") else {
+    eprintln!("MEASURE_SECRET ist nicht gesetzt — damit kann kein Link signiert werden");
+    std::process::exit(1);
+  };
+  let base = measure::link_base();
+  let invite = measure::new_invite(label, days);
+  let token = sign_invite(secret.as_bytes(), &invite);
+
+  let store = admin::Store::new(admin::dir_from_env());
+  let record = admin::InviteRecord {
+    id: invite.i.clone(),
+    label: invite.n.clone(),
+    created_by: 0,
+    created_at: now_secs(),
+    expires_at: invite.e,
+    revoked: false,
+  };
+  if let Err(error) = store.add_invite(record).await {
+    eprintln!(
+      "Warnung: die Einladung steht nicht in {}/invites.json: {error}",
+      store.dir().display()
+    );
+  }
+  println!("Bezeichnung: {}", invite.n);
+  println!("Läuft ab: {} (Unix-Sekunden)", invite.e);
+  println!("Token: {token}");
+  println!("Link: {}", measure::link(&base, &token));
+  std::process::exit(0);
+}
+
 #[tokio::main]
 async fn main() {
+  // `mint-measure-invite <label> [days]` prints a link and exits; no server.
+  let args: Vec<String> = std::env::args().skip(1).collect();
+  if args.first().map(String::as_str) == Some("mint-measure-invite") {
+    mint_measure_invite(&args[1..]).await;
+  }
+
   tracing_subscriber::fmt()
     .with_env_filter(
       tracing_subscriber::EnvFilter::try_from_default_env()
@@ -457,13 +664,28 @@ async fn main() {
     )
     .init();
 
-  let app = App::default();
+  let store = admin::Store::new(admin::dir_from_env());
+  let auth = auth::Auth::from_env(Arc::new(store.clone()));
+  let admin = admin::Admin::from_env(auth.clone(), store);
+  let app = App {
+    measure: MeasureUpload::from_env(),
+    admin: Some(admin.clone()),
+    ..App::default()
+  };
   tokio::spawn(clock_ticker(app.clone()));
 
-  let router = Router::new()
+  // Only the API is used from the GitHub Pages frontend, so the CORS layer
+  // belongs on that part and not on the whole router: `/auth` and `/admin`
+  // must never answer with CORS headers.
+  let api = Router::new()
     .route("/api/health", get(health))
     .route("/api/games", post(create_game))
     .route("/api/games/{id}", get(get_game))
+    // the only route that takes a (bounded) request body
+    .route(
+      "/api/measurements",
+      post(upload_measurement).layer(DefaultBodyLimit::max(measure::MAX_UPLOAD_BYTES)),
+    )
     .route("/ws/{id}", get(ws_handler))
     .with_state(app)
     .layer(cors_layer());
@@ -473,6 +695,7 @@ async fn main() {
     .iter()
     .map(Path::new)
     .find(|candidate| candidate.is_dir());
+  let router = api.merge(auth::router(auth)).merge(admin::router(admin));
   let router = match dist {
     Some(dist) => {
       tracing::info!("serving {}", dist.display());
@@ -506,6 +729,234 @@ async fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use fling_protocol::MeasureInvite;
+  use std::path::PathBuf;
+
+  /* ---------------------------------------------------------------- *
+   * measurement uploads
+   * ---------------------------------------------------------------- */
+
+  const TEST_SECRET: &[u8] = b"test-secret";
+
+  /// An `App` that writes into its own temporary directory.
+  fn measure_app() -> (App, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("arrow-chess-measure-{}", measure::random_hex(12)));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let app = App {
+      measure: Some(MeasureUpload {
+        secret: TEST_SECRET.to_vec(),
+        dir: dir.clone(),
+      }),
+      ..App::default()
+    };
+    (app, dir)
+  }
+
+  fn bearer(token: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+      AUTHORIZATION,
+      format!("Bearer {token}").parse().expect("header"),
+    );
+    headers
+  }
+
+  fn invite_token() -> String {
+    sign_invite(TEST_SECRET, &measure::new_invite("Wurf-Test", 30))
+  }
+
+  fn invite_id(token: &str) -> String {
+    verify_invite(TEST_SECRET, token).expect("valid invite").i
+  }
+
+  /// The export the measure page produces, with `count` throw records.
+  fn export_body(count: usize) -> Bytes {
+    let throws: Vec<Value> = (0..count)
+      .map(|index| json!({ "id": format!("t{index}"), "task": "target", "from": 52 }))
+      .collect();
+    let body = json!({
+      "version": 1,
+      "name": "Testperson",
+      "created": "2026-01-01T10:00:00.000Z",
+      "throws": throws,
+    });
+    Bytes::from(serde_json::to_vec(&body).unwrap())
+  }
+
+  async fn json_body(response: Response) -> Value {
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+      .await
+      .expect("body");
+    serde_json::from_slice(&bytes).expect("json")
+  }
+
+  #[tokio::test]
+  async fn upload_writes_one_file_with_upload_block() {
+    let (app, dir) = measure_app();
+    let token = invite_token();
+    let id = invite_id(&token);
+    let response =
+      upload_measurement(State(app), bearer(&token), export_body(2)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    let answer = json_body(response).await;
+    assert_eq!(answer["ok"], json!(true));
+    let file = answer["file"].as_str().expect("file name").to_string();
+    assert!(
+      file.contains(&format!("-{id}-")),
+      "file name carries the invite id: {file}"
+    );
+    assert!(file.ends_with(".json"));
+
+    let written: Value =
+      serde_json::from_slice(&std::fs::read(dir.join(&file)).expect("file written"))
+        .expect("json on disk");
+    assert_eq!(written["version"], json!(1));
+    assert_eq!(written["name"], json!("Testperson"));
+    assert_eq!(written["throws"].as_array().unwrap().len(), 2);
+    assert_eq!(written["upload"]["invite"], json!(id));
+    assert_eq!(written["upload"]["label"], json!("Wurf-Test"));
+    assert!(written["upload"]["received"].as_u64().unwrap() > 0);
+    // exactly one file, no temporary leftovers
+    let names: Vec<String> = std::fs::read_dir(&dir)
+      .unwrap()
+      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+      .collect();
+    assert_eq!(names, vec![file]);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_without_token_is_rejected() {
+    let (app, dir) = measure_app();
+    let response = upload_measurement(State(app), HeaderMap::new(), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_with_foreign_token_is_rejected() {
+    let (app, dir) = measure_app();
+    let foreign = sign_invite(b"other-secret", &measure::new_invite("Test", 30));
+    let response = upload_measurement(State(app), bearer(&foreign), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_with_expired_invite_is_rejected() {
+    let (app, dir) = measure_app();
+    let expired = sign_invite(
+      TEST_SECRET,
+      &MeasureInvite {
+        e: now_secs() - 1,
+        ..measure::new_invite("Test", 30)
+      },
+    );
+    let response = upload_measurement(State(app), bearer(&expired), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_with_broken_body_is_rejected() {
+    let (app, dir) = measure_app();
+    let token = invite_token();
+    let cases = [
+      Bytes::from_static(b"kein json"),
+      Bytes::from_static(b"[]"),
+      serde_json::to_vec(&json!({ "version": 2, "throws": [{ "id": "t" }] }))
+        .map(Bytes::from)
+        .unwrap(),
+      serde_json::to_vec(&json!({ "version": 1 }))
+        .map(Bytes::from)
+        .unwrap(),
+      serde_json::to_vec(&json!({ "version": 1, "throws": [] }))
+        .map(Bytes::from)
+        .unwrap(),
+      serde_json::to_vec(&json!({ "version": 1, "throws": "nein" }))
+        .map(Bytes::from)
+        .unwrap(),
+    ];
+    for body in cases {
+      let response = upload_measurement(State(app.clone()), bearer(&token), body).await;
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_without_measure_secret_is_not_configured() {
+    let (_, dir) = measure_app();
+    let app = App::default();
+    let token = invite_token();
+    let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn the_twenty_first_upload_is_rejected() {
+    let (app, dir) = measure_app();
+    let token = invite_token();
+    for _ in 0..measure::MAX_UPLOADS {
+      let response =
+        upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
+      assert_eq!(response.status(), StatusCode::CREATED);
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), measure::MAX_UPLOADS);
+    let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), measure::MAX_UPLOADS);
+    std::fs::remove_dir_all(&dir).ok();
+  }
+
+  #[tokio::test]
+  async fn upload_with_a_revoked_invite_is_rejected() {
+    let (mut app, dir) = measure_app();
+    let admin_dir = std::env::temp_dir().join(format!("arrow-chess-admin-{}", measure::random_hex(10)));
+    let store = admin::Store::new(admin_dir.clone());
+    app.admin = Some(admin::Admin::for_tests(
+      store.clone(),
+      "http://localhost:8080",
+      vec![],
+      None,
+    ));
+
+    let token = invite_token();
+    let id = invite_id(&token);
+    store
+      .add_invite(admin::InviteRecord {
+        id: id.clone(),
+        label: "Wurf-Test".to_string(),
+        created_by: 1,
+        created_at: now_secs(),
+        expires_at: now_secs() + 3600,
+        revoked: false,
+      })
+      .await
+      .expect("invite");
+    // listed but not revoked: still accepted
+    let response =
+      upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    store.revoke_invite(&id).await.expect("revoke");
+    let response = upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+    // an invite that is not in invites.json at all stays valid (CLI, old files)
+    let unknown = invite_token();
+    let response = upload_measurement(State(app), bearer(&unknown), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&admin_dir).ok();
+  }
 
   #[tokio::test]
   async fn probe_reports_a_live_socket() {

@@ -184,7 +184,8 @@ Nächstes zu tun ist. Vier Teile, zusammen 91 Würfe (etwa 10 Minuten): Ziel
 (30, volles Brett), Wiederholung (2× 8 auf dasselbe Ziel, mindestens 3 Felder),
 Ziel auf kleinerem Brett (30, 70 %), Absicht (15). Brettgröße und Abprallen sind
 fest vorgegeben, zwischen den Teilen kommt eine Pause mit „Weiter“, am Ende ein
-Button zum Herunterladen (`measure-test-<name>-<datum>.json`). Der Fortschritt
+Button zum Herunterladen (`measure-test-<name>-<datum>.json`) — mit
+Einladungslink (`?invite=`) stattdessen „Ergebnis hochladen“. Der Fortschritt
 bleibt beim Neuladen erhalten. Jeder Wurf trägt `protocol: "guided-v1"` und
 `section`. Gespeichert wird getrennt vom freien Modus
 (`arrowchess:measure:guided`).
@@ -245,6 +246,165 @@ Trefferquote, mittlerer Weitenfehler (signiert, entlang der Zielrichtung),
 mittlerer Seitenfehler und der Anteil „zu schwach“. Für Absicht-Würfe kommen
 Mittelwert und Streuung der Geschwindigkeit pro Ansage dazu — damit sieht man,
 ob „stark“ wirklich schneller ist und wie weit die Modelle auseinanderliegen.
+
+### Messungen hochladen
+
+Wer den geführten Test über einen Einladungslink aufruft
+(`/measure/?invite=<token>`), bekommt am Ende statt nur „Datei herunterladen“
+den Button **Ergebnis hochladen**: derselbe JSON-Payload wie beim Export geht an
+`POST /api/measurements` (Header `Authorization: Bearer <token>`), der Server
+legt ihn mit einem zusätzlichen Feld `upload` in `MEASURE_DIR` ab. Der Token
+verschwindet beim Laden aus der Adresszeile, der Download bleibt als Fallback
+(und nach einem Fehler) immer da. Ohne Einladungslink ändert sich nichts.
+
+Der Server braucht dafür:
+
+| Variable | Bedeutung |
+| --- | --- |
+| `MEASURE_SECRET` | HMAC-Secret der Einladungstokens. **Leer oder nicht gesetzt = keine Uploads** (Antwort 503, kein Dev-Fallback) |
+| `MEASURE_DIR` | Zielverzeichnis der JSON-Dateien, Standard `./measurements`; wird beim Start angelegt (im Container `/data/measurements`) |
+| `MEASURE_LINK_BASE` | Basis der gedruckten Links, Standard `https://relacibo.github.io/fling-chess` |
+
+Einen Link erzeugt das Server-Binary selbst (liest `MEASURE_SECRET`, startet
+keinen Server, gibt Token und Link aus):
+
+```bash
+cargo run --manifest-path server/Cargo.toml -- mint-measure-invite wurf-test 30
+docker compose exec fling-chess arrow-chess-server mint-measure-invite wurf-test 30
+```
+
+Das zweite Argument sind die Tage bis zum Ablauf (Standard 30). Die
+hochgeladenen Dateien heißen `<unix-sekunden>-<invite-id>-<zufall>.json`; pro
+Invite-ID sind es höchstens 20, der Body darf 8 MB groß sein (1–2000 Würfe).
+`MEASURE_DIR` muss im Container ein Volume sein, sonst sind die Uploads beim
+nächsten Deploy weg (`VOLUME /data` im Image).
+
+Der Befehl trägt die Einladung zusätzlich in `invites.json` ein (siehe
+[Login und Admin-Backend](#login-und-admin-backend)), damit sie in der Verwaltung
+auftaucht und widerrufen werden kann. Bequemer geht das direkt dort: ein Formular
+erzeugt den Link, ein Button widerruft ihn.
+
+## Login und Admin-Backend
+
+Der GitHub-Login (`/auth/...`) ist für alle da und sagt nur, **wer** jemand ist;
+das Admin-Backend (`/admin/...`) prüft zusätzlich die Rechte. Beides liefert
+**der Spielserver selbst** aus (gleiche Origin wie die API, deshalb ohne CORS).
+Kein Build-Schritt, keine Datenbank — zwei JSON-Dateien im Verzeichnis
+`ADMIN_DATA`.
+
+### OAuth-App anlegen
+
+GitHub → Settings → Developer settings → OAuth Apps → **New OAuth App**:
+
+| Feld | Wert |
+| --- | --- |
+| Homepage URL | `https://fling-chess.rcbnet.work` |
+| Authorization callback URL | `https://fling-chess.rcbnet.work/auth/github/callback` |
+
+Die Callback-URL ist genau `PUBLIC_BASE_URL` + `/auth/github/callback`. Client-ID
+und Client-Secret kommen in die Umgebung. Der GitHub-Access-Token wird nur für
+zwei Anfragen (`/user`, `/user/emails`) benutzt und nicht gespeichert.
+
+### Umgebungsvariablen
+
+| Variable | Bedeutung |
+| --- | --- |
+| `GITHUB_CLIENT_ID` | Client-ID der OAuth-App |
+| `GITHUB_CLIENT_SECRET` | Client-Secret der OAuth-App |
+| `SESSION_SECRET` | HMAC-Secret für das Session-Cookie (`fc_session`) und den OAuth-State. **Pflicht**, kein Dev-Fallback |
+| `PUBLIC_BASE_URL` | Öffentliche Basis, z. B. `https://fling-chess.rcbnet.work`; bestimmt Callback-URL und die Herkunftsprüfung. Ohne Wert `http://localhost:$PORT` |
+| `ADMIN_GITHUB_IDS` | Kommagetrennte numerische GitHub-IDs der Bootstrap-Admins; in der Oberfläche nicht entfernbar |
+| `ADMIN_DATA` | Verzeichnis für `admins.json` und `invites.json`; Standard: neben `MEASURE_DIR` (im Container `/data/admin`), sonst `./admin-data` |
+
+Die früheren Namen `ADMIN_BASE_URL` und `ADMIN_SECRET` werden nicht mehr
+gelesen. Fehlt `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` oder `SESSION_SECRET`,
+antworten alle `/auth`- und `/admin`-Routen mit **503 „Anmeldung nicht
+eingerichtet“**.
+
+### Ablauf des Logins
+
+`GET /auth/github/login?next=<pfad>` setzt ein signiertes State-Cookie
+(10 Minuten) und leitet zu GitHub; der Pfad steckt **im** signierten State, nicht
+in einem eigenen Cookie. `GET /auth/github/callback` prüft den State gegen das
+Cookie, tauscht den Code, liest Benutzer und bestätigte E-Mails und setzt das
+Session-Cookie `fc_session` (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` außer
+bei `http://localhost…`, 7 Tage). Es enthält nur GitHub-ID, Login und Ablauf,
+keine E-Mail-Adressen. `POST /auth/logout` löscht es.
+
+`next` darf nur ein Pfad auf dieser Instanz sein: genau ein führendes `/`, kein
+`//`, kein `\`, kein Schema, keine Steuerzeichen — alles andere wird `/`. Ein
+Login kann also nicht auf eine fremde Seite führen.
+
+`SameSite=Lax` statt `Strict` ist nötig, weil der Rücksprung von GitHub eine
+Navigation von einer anderen Site ist: mit `Strict` käme das State-Cookie nicht
+mit. Deshalb ist die Herkunftsprüfung bei POST (siehe Sicherheit) Pflicht.
+
+### Admin-Rechte
+
+`/admin/...` verlangt eine Session **und** Admin-Rechte: ohne Session geht es zu
+`/auth/github/login?next=<aktueller Pfad>`, mit Session aber ohne Rechte auf eine
+403-Seite „Kein Zugang“. Zugelassen ist, wer mit seiner numerischen GitHub-ID in
+`ADMIN_GITHUB_IDS` oder in `admins.json` steht, oder wessen **bestätigte**
+E-Mail dort als E-Mail-Eintrag steht: Die Adressen werden beim Login einmal
+abgefragt, ein passender Eintrag bekommt dabei die GitHub-ID — die Adresse selbst
+landet nie im Cookie. Geprüft wird bei jeder Anfrage, Entfernen wirkt sofort.
+
+### Erster Login
+
+Die eigene numerische GitHub-ID:
+
+```bash
+curl -s https://api.github.com/users/<login> | grep '"id"'
+```
+
+Diese ID in `ADMIN_GITHUB_IDS` eintragen (z. B. `ADMIN_GITHUB_IDS=1234567`), neu
+starten, `…/admin` öffnen. Weitere Admins kommen über die Seite **Admins** dazu:
+per GitHub-Benutzername (der Server holt die ID über
+`https://api.github.com/users/<login>`) oder per E-Mail-Adresse. Bootstrap-IDs
+sind in der Oberfläche nicht entfernbar, und niemand kann sich selbst entfernen.
+
+### Einladungen, Messungen, Admins
+
+**Einladungen** erzeugt einen `MeasureInvite`-Token mit `MEASURE_SECRET` (gleiche
+Link-Basis `MEASURE_LINK_BASE` wie `mint-measure-invite`) und trägt ihn in
+`invites.json` ein: Bezeichnung (max. 40 Zeichen), Gültigkeit 1–365 Tage
+(Standard 30), Uploads pro Link, Status und der Link mit Kopier-Button.
+**Widerrufen** setzt `revoked: true`; `POST /api/measurements` antwortet dann mit
+**401**. Einladungen, die nicht in `invites.json` stehen, bleiben gültig —
+`mint-measure-invite` trägt sie ab jetzt dort ein (`created_by: 0`).
+
+**Messungen** listet die Dateien aus `MEASURE_DIR` (neueste zuerst) mit
+Einladung, Name, Anzahl Würfe, Größe und Datum; `GET /admin/measurements/<datei>`
+liefert die Datei als Download. Der Dateiname wird streng geprüft (nur das
+Server-Format `<unix>-<invite-id>-<zufall>.json`), alles andere ist 404.
+
+### Sicherheit
+
+- `/auth` und `/admin` bekommen **keine CORS-Header** (die CORS-Layer liegt nur
+  auf der API). Alle ändernden Requests sind POST aus einem Formular, und
+  `Origin` bzw. `Referer` muss zu `PUBLIC_BASE_URL` passen, sonst 403 — bei
+  `SameSite=Lax` ist das die eigentliche CSRF-Absicherung.
+- Alle Werte in den Seiten werden HTML-escaped; die Seiten sind serverseitig
+  gerendert, JavaScript gibt es nur für den Kopier-Button.
+- `ADMIN_DATA` gehört ins Volume (`/data`), sonst sind Admins und Einladungen
+  beim nächsten Deploy weg.
+- **Späterer Spieler-Login:** Auf der GitHub-Pages-Domain (`relacibo.github.io`)
+  kann dieses Cookie nicht mitbenutzt werden — die Seiten liegen auf einer
+  anderen Domain, das Cookie wäre dort ein Third-Party-Cookie und wird von
+  Browsern blockiert bzw. abgeschaltet. Dafür braucht es entweder ein eigenes
+  Token (z. B. ein kurzlebiges, signiertes Ticket im `localStorage`, wie bei den
+  Sitz-Tickets) oder das Frontend muss von derselben Domain ausgeliefert werden.
+
+### Einen Bereich ergänzen
+
+`server/src/admin/<bereich>.rs` anlegen mit einer `pub fn router() ->
+Router<Admin>` (Pfade unter `/admin/...`, Handler mit `State<Admin>` und
+`Extension<Session>`), dann in `server/src/admin/mod.rs` ein `mod <bereich>;` und
+ein `.merge(<bereich>::router())` ergänzen — Login und Session kommen aus
+`server/src/auth/`, die Rechteprüfung (`RequireAdmin`), 503- und CSRF-Prüfung,
+Navigation und Layout vom Unterbau in `admin/mod.rs` und `html.rs`. Neue Daten
+bekommen eine eigene JSON-Datei in `store.rs` (atomar schreiben, ein Mutex um
+Lesen-Ändern-Schreiben).
 
 ## Wie es gebaut ist
 
@@ -522,6 +682,13 @@ offenlegen.
   (`/api/rooms`, `/api/health`, `/queue`). Beide bekommen
   `TICKET_SECRET`/`INTERNAL_SECRET` aus `/home/reinhard/docker/fling-chess.env`;
   `ALLOWED_ORIGINS` steht auf `https://relacibo.github.io`.
+  Nur `fling-chess` bekommt zusätzlich `/home/reinhard/docker/fling-chess-admin.env`
+  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_SECRET`, `MEASURE_SECRET`,
+  `PUBLIC_BASE_URL`, `ADMIN_GITHUB_IDS`) und das Volume
+  `./binds/fling-chess:/data` (Messungen und Admin-Daten). Ein eigener
+  Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth` und
+  `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim Matchmaker,
+  der sonst alles unter `/api` bekommt.
   Das Image `ghcr.io/relacibo/fling-chess-server:latest` baut
   `.github/workflows/server.yml` und deployt beide Services per SSH.
 - **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
@@ -537,6 +704,9 @@ VITE_WS_BASE=wss://fling-chess.rcbnet.work \
 npm run build
 ```
 
-Der Server kennt zwei Umgebungsvariablen: `PORT` (Standard 8080) und
-`ALLOWED_ORIGINS` (kommagetrennt; leer = jede Origin). `GET /api/health`
-liefert `{"ok":true,"games":<n>}` für Monitoring und Healthchecks.
+Der Server kennt drei Umgebungsvariablen: `PORT` (Standard 8080),
+`ALLOWED_ORIGINS` (kommagetrennt; leer = jede Origin) und für Mess-Uploads
+`MEASURE_SECRET`/`MEASURE_DIR` (siehe „Messungen hochladen"). Dazu kommen die
+`ADMIN_*`, `GITHUB_*`- und `SESSION_SECRET`/`PUBLIC_BASE_URL` des
+[Logins und Admin-Backends](#login-und-admin-backend). `GET /api/health` liefert
+`{"ok":true,"games":<n>}` für Monitoring und Healthchecks.
