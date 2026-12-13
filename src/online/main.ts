@@ -55,41 +55,87 @@ const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
  * The seat ticket is kept in localStorage so a reload, a closed tab or a
  * network drop can come back to the same seat. It never goes into the address
  * bar; `fling:last` points at the newest game for the resume button.
+ *
+ * Stored per seat, not per game: opening your own invite link in the same
+ * browser (to test it) must not overwrite your own ticket.
  */
 const TICKET_PREFIX = 'fling:ws:';
 const TICKET_LAST = 'fling:last';
-const TICKET_TTL_MS = 3 * 60 * 60 * 1000;
-const ticketKey = (id: string): string => `${TICKET_PREFIX}${id}`;
+const TICKET_TAB = 'fling:tab';
+const ticketKey = (id: string, seat: 'w' | 'b'): string => `${TICKET_PREFIX}${id}:${seat}`;
+
+interface TicketInfo {
+  seat: 'w' | 'b';
+  /** Expiry in milliseconds, from the signed payload. */
+  exp: number;
+}
 
 interface StoredGame {
   game: string;
+  seat: 'w' | 'b';
   url: string;
-  at: number;
+  exp: number;
+}
+
+/** Reads `{s, e}` from the ticket payload (signature is not verified here). */
+function ticketInfo(ticket: string | null): TicketInfo | null {
+  if (!ticket) return null;
+  const payload = ticket.split('.')[0];
+  try {
+    const padded = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const json = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+    const parsed = JSON.parse(json) as { s?: string; e?: number };
+    if ((parsed.s !== 'w' && parsed.s !== 'b') || typeof parsed.e !== 'number') return null;
+    return { seat: parsed.s, exp: parsed.e * 1000 };
+  } catch {
+    return null;
+  }
 }
 
 function rememberGame(game: string, url: string): void {
+  const info = ticketInfo(new URL(url, location.href).searchParams.get('ticket'));
+  if (!info) return; // spectator: nothing to come back to
   try {
-    localStorage.setItem(ticketKey(game), url);
-    if (!url.includes('?ticket=')) return;
-    const raw = localStorage.getItem(TICKET_LAST);
-    const previous = raw ? (JSON.parse(raw) as { game?: string }) : null;
-    if (previous?.game !== game) {
-      localStorage.setItem(TICKET_LAST, JSON.stringify({ game, at: Date.now() }));
-    }
+    localStorage.setItem(ticketKey(game, info.seat), url);
+    localStorage.setItem(TICKET_LAST, JSON.stringify({ game, seat: info.seat }));
+    // Which seat this tab watches: a reload must come back to that seat even
+    // when another tab of the same browser opened the invite link.
+    sessionStorage.setItem(TICKET_TAB, JSON.stringify({ game, seat: info.seat }));
   } catch {
     // private mode / blocked storage: reconnect still works within the tab
   }
 }
 
+/** The seat this tab had for `game` (survives a reload, not a new tab). */
+function tabSeatUrl(game: string): string | null {
+  try {
+    const raw = sessionStorage.getItem(TICKET_TAB);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { game?: string; seat?: string };
+    if (parsed.game !== game || (parsed.seat !== 'w' && parsed.seat !== 'b')) return null;
+    const url = localStorage.getItem(ticketKey(game, parsed.seat));
+    const info = ticketInfo(url ? new URL(url, location.href).searchParams.get('ticket') : null);
+    if (!url || !info || info.exp <= Date.now()) return null;
+    return url;
+  } catch {
+    return null;
+  }
+}
+
 function storedGame(): StoredGame | null {
   try {
-    const raw = localStorage.getItem(TICKET_LAST);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { game?: string; at?: number };
-    if (!parsed.game || typeof parsed.at !== 'number') return null;
-    const url = localStorage.getItem(ticketKey(parsed.game));
-    if (!url || Date.now() - parsed.at > TICKET_TTL_MS) return null;
-    return { game: parsed.game, url, at: parsed.at };
+    // Prefer the seat this tab already knows; fall back to the newest game.
+    const candidates = [sessionStorage.getItem(TICKET_TAB), localStorage.getItem(TICKET_LAST)];
+    for (const raw of candidates) {
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as { game?: string; seat?: string };
+      if (!parsed.game || (parsed.seat !== 'w' && parsed.seat !== 'b')) continue;
+      const url = localStorage.getItem(ticketKey(parsed.game, parsed.seat));
+      const info = ticketInfo(url ? new URL(url, location.href).searchParams.get('ticket') : null);
+      if (!url || !info || info.exp <= Date.now()) continue;
+      return { game: parsed.game, seat: parsed.seat, url, exp: info.exp };
+    }
+    return null;
   } catch {
     return null;
   }
@@ -98,8 +144,10 @@ function storedGame(): StoredGame | null {
 function forgetGame(): void {
   try {
     const raw = localStorage.getItem(TICKET_LAST);
-    const parsed = raw ? (JSON.parse(raw) as { game?: string }) : null;
-    if (parsed?.game) localStorage.removeItem(ticketKey(parsed.game));
+    const parsed = raw ? (JSON.parse(raw) as { game?: string; seat?: string }) : null;
+    if (parsed?.game && (parsed.seat === 'w' || parsed.seat === 'b')) {
+      localStorage.removeItem(ticketKey(parsed.game, parsed.seat));
+    }
     localStorage.removeItem(TICKET_LAST);
   } catch {
     // nothing to clean up
@@ -546,10 +594,11 @@ function showError(message: string): void {
 const initialGame = params.get('g');
 if (initialGame) {
   const ticket = params.get('t');
-  const stored = localStorage.getItem(ticketKey(initialGame));
+  const stored = storedGame();
   const url = ticket
     ? `${wsBase()}/ws/${encodeURIComponent(initialGame)}?ticket=${ticket}`
-    : (stored ?? `${wsBase()}/ws/${encodeURIComponent(initialGame)}`);
+    : (tabSeatUrl(initialGame) ??
+        (stored?.game === initialGame ? stored.url : `${wsBase()}/ws/${encodeURIComponent(initialGame)}`));
   openGame(initialGame, url);
 } else {
   lobbyEl.hidden = false;
