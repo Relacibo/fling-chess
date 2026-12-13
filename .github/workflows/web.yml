@@ -20,7 +20,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository_owner }}/fling-chess-web
+  IMAGE_NAME: relacibo/fling-chess-web
 
 jobs:
   build-and-deploy:
