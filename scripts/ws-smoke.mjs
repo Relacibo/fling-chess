@@ -3,7 +3,7 @@
  * End-to-end smoke test for the multiplayer server.
  *
  *   node scripts/ws-smoke.mjs
- *   ARROW_CHESS_URL=http://127.0.0.1:8080 node scripts/ws-smoke.mjs
+ *   FLING_CHESS_URL=http://127.0.0.1:8080 node scripts/ws-smoke.mjs
  *
  * Uses only Node's built-in fetch and WebSocket. Starts `cargo run` itself when
  * nothing answers on the port, and stops it again. The script signs guest
@@ -16,7 +16,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 
 const PORT = Number(process.env.PORT ?? 8099);
-const BASE = process.env.ARROW_CHESS_URL ?? `http://127.0.0.1:${PORT}`;
+const BASE = process.env.FLING_CHESS_URL ?? `http://127.0.0.1:${PORT}`;
 const WS_BASE = BASE.replace(/^http/, 'ws');
 const TIMEOUT = 8000;
 const SECRET = process.env.SESSION_SECRET ?? 'smoke-session-secret';
@@ -171,7 +171,7 @@ async function main() {
   if (!(await serverUp())) {
     console.log(`No server on ${BASE}, starting the game server …`);
     const root = new URL('..', import.meta.url).pathname;
-    const build = spawnSync('cargo', ['build', '--quiet', '-p', 'arrow-chess-server'], {
+    const build = spawnSync('cargo', ['build', '--quiet', '-p', 'fling-chess-server'], {
       cwd: root,
       stdio: 'inherit',
     });
@@ -179,7 +179,7 @@ async function main() {
       console.error('cargo build failed');
       process.exit(1);
     }
-    spawned = spawn(`${root}target/debug/arrow-chess-server`, [], {
+    spawned = spawn(`${root}target/debug/fling-chess-server`, [], {
       env: {
         ...process.env,
         PORT: String(PORT),

@@ -318,15 +318,43 @@ fn forbidden(session: &Session) -> Response {
  * layout
  * ------------------------------------------------------------------ */
 
-const NAV: [html::NavItem; 3] = [
-  ("invites", "/admin/invites", "Einladungen"),
-  ("measurements", "/admin/measurements", "Messungen"),
+const NAV: [html::NavItem; 2] = [
+  ("measurements", "/admin/invites", "Messungen"),
   ("admins", "/admin/admins", "Admins"),
+];
+
+/// The two pages of the "Messungen" area, as a tab row below the header.
+const MEASURE_TABS: [html::NavItem; 2] = [
+  ("invites", "/admin/invites", "Einladungen"),
+  ("measurements", "/admin/measurements", "Ergebnisse"),
 ];
 
 /// A page with navigation — the one layout every area uses.
 pub fn render(session: &Session, active: &str, title: &str, body: &str) -> Html<String> {
-  Html(html::page(&NAV, active, session.display_name(), title, body))
+  Html(html::page(
+    &NAV,
+    active,
+    None,
+    session.display_name(),
+    title,
+    body,
+  ))
+}
+
+/// A page inside "Messungen": the same layout plus the tabs, with `tab` marked.
+pub fn render_measure(session: &Session, tab: &str, title: &str, body: &str) -> Html<String> {
+  let sub = html::SubNav {
+    items: &MEASURE_TABS,
+    active: tab,
+  };
+  Html(html::page(
+    &NAV,
+    "measurements",
+    Some(sub),
+    session.display_name(),
+    title,
+    body,
+  ))
 }
 
 /* ------------------------------------------------------------------ *

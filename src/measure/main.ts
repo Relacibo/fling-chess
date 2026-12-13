@@ -27,6 +27,8 @@ import {
  * mode with all switches (`?free=1`). They store separately.
  */
 const GUIDED = !new URLSearchParams(window.location.search).has('free');
+// The keys keep the old name: historischer Präfix, bleibt — renaming them would
+// throw away recorded measurements.
 const STORE_KEY = GUIDED ? 'arrowchess:measure:guided' : 'arrowchess:measure';
 
 /** One part of the guided test. */
@@ -331,9 +333,48 @@ function takeInviteFromUrl(): string | null {
 }
 
 const invitedFromUrl = takeInviteFromUrl();
+
+/**
+ * The name inside an invite token, if it has one. Only reads the payload before
+ * the dot — verification is the server's job; here it is just a prefill.
+ */
+function inviteName(token: string): string {
+  try {
+    const payload = token.split('.')[0];
+    if (!payload) return '';
+    const base64 = payload.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
+    const binary = window.atob(padded);
+    const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+    const data = JSON.parse(new TextDecoder().decode(bytes)) as { n?: unknown };
+    return typeof data.n === 'string' ? data.n.trim() : '';
+  } catch {
+    return '';
+  }
+}
+
 if (invitedFromUrl) {
   store.invite = invitedFromUrl;
   save();
+}
+
+/**
+ * Name the admin put into the invite. It is fixed: the fields show it
+ * read-only, and the server stores it no matter what the upload says.
+ */
+const fixedName = store.invite ? inviteName(store.invite) : '';
+if (fixedName && store.name !== fixedName) {
+  store.name = fixedName;
+  save();
+}
+
+/** Shows the fixed name read-only, with a hint why it cannot be changed. */
+function lockName(input: HTMLInputElement): void {
+  if (!fixedName) return;
+  input.value = fixedName;
+  input.readOnly = true;
+  input.title = 'Der Name ist in der Einladung festgelegt.';
+  input.classList.add('locked');
 }
 
 /* ------------------------------------------------------------------ *
@@ -1220,7 +1261,7 @@ function showIntro(): void {
      <p class="guide-small">Gespeichert werden nur die Mausbewegungen auf dem Brett, die
      Brettgröße und der Browser – keine persönlichen Daten außer dem Namen, falls du einen
      angibst. Der Fortschritt bleibt im Browser, du kannst also neu laden.</p>
-     <label class="guide-name"><span>Name (optional)</span>
+     <label class="guide-name"><span>${fixedName ? 'Name (aus der Einladung)' : 'Name (optional)'}</span>
        <input type="text" id="guideName" autocomplete="off" spellcheck="false" /></label>`,
     'Los geht’s',
     () => {
@@ -1231,6 +1272,7 @@ function showIntro(): void {
   );
   const input = document.getElementById('guideName') as HTMLInputElement;
   input.value = store.name;
+  lockName(input);
   input.addEventListener('input', () => {
     store.name = input.value;
     save();
@@ -1243,6 +1285,7 @@ function showIntro(): void {
 
 buildDistTable();
 nameInput.value = store.name;
+lockName(nameInput);
 applyScale();
 prepareNext();
 

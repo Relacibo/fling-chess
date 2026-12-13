@@ -906,9 +906,8 @@ mod tests {
     let measure = sign_invite(
       app.config.keys.invite(),
       &Invite::Measure(fling_protocol::MeasureInvite {
-        n: "Test".to_string(),
         i: "0a1b2c3d".to_string(),
-        e: now_secs() + 60,
+        n: Some("Test".to_string()),
       }),
     );
     assert_eq!(app.invite_seat("abcd1234", &measure), None);

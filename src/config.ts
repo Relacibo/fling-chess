@@ -15,6 +15,8 @@ export interface InteractionConfig {
   holdMs: number;
 }
 
+// The keys keep the old name: historischer Präfix, bleibt — renaming them would
+// drop everybody's settings.
 const KEY_TARGET = 'arrowchess:target';
 const KEY_FRICTION = 'arrowchess:friction';
 const KEY_HOLD = 'arrowchess:hold';

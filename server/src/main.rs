@@ -1,4 +1,4 @@
-//! Arrow Chess multiplayer server.
+//! Fling Chess multiplayer server.
 //!
 //! * `POST /api/games`        – create a game, returns `{"id": "..."}`
 //! * `POST /api/games/:id/seats` – internal: assign a seat to a session `sub`
@@ -371,16 +371,24 @@ async fn upload_measurement(
         .and_then(Value::as_str)
     })
     .map(str::to_string);
-  let name = value
-    .get("name")
-    .and_then(Value::as_str)
-    .map(str::to_string);
+  // A name set by the admin in the invite wins: the page shows it read-only,
+  // and a hand-made upload cannot replace it either.
+  let fixed_name = invite.n.as_deref().map(str::trim).filter(|name| !name.is_empty());
+  let name = match fixed_name {
+    Some(fixed) => {
+      if let Value::Object(map) = &mut value {
+        map.insert("name".to_string(), json!(fixed));
+      }
+      Some(fixed.to_string())
+    }
+    None => value.get("name").and_then(Value::as_str).map(str::to_string),
+  };
 
   let received = now_secs();
   if let Value::Object(map) = &mut value {
     map.insert(
       "upload".to_string(),
-      json!({ "invite": invite_id, "label": invite.n, "received": received }),
+      json!({ "invite": invite_id, "name": invite.n, "received": received }),
     );
   }
   let size = body.len() as i64;
@@ -767,29 +775,23 @@ fn cors_layer() -> CorsLayer {
   }
 }
 
-/// `mint-measure-invite <label> [days=30]` — prints token and link, then exits.
+/// `mint-measure-invite [name]` — prints token and link, then exits.
 ///
 /// Needs `INVITE_SECRET` (the same the running server has) and `DATABASE_URL`;
 /// `MEASURE_LINK_BASE` only changes the printed link and never touches the
 /// signature. The invite is stored in `measure_invites` (with `created_by: 0`)
 /// so the admin backend lists it and the upload route accepts it — it accepts
-/// nothing that no admin and no command line ever stored.
+/// nothing that no admin and no command line ever stored. There is no expiry:
+/// the invite is good until an admin revokes it.
 async fn mint_measure_invite(args: &[String]) -> ! {
-  let label = args.first().map(|label| label.trim()).filter(|label| !label.is_empty());
-  let Some(label) = label else {
-    eprintln!("Aufruf: arrow-chess-server mint-measure-invite <bezeichnung> [tage=30]");
+  let name = args.first().map(|name| name.trim()).filter(|name| !name.is_empty());
+  if name.is_some_and(|name| name.chars().count() > measure::MAX_INVITE_NAME) {
+    eprintln!(
+      "Der Name darf höchstens {} Zeichen lang sein",
+      measure::MAX_INVITE_NAME
+    );
     std::process::exit(1);
-  };
-  let days: u64 = match args.get(1) {
-    None => 30,
-    Some(text) => match text.parse::<u64>() {
-      Ok(days) if days > 0 && days <= 365 => days,
-      _ => {
-        eprintln!("Tage müssen eine Zahl zwischen 1 und 365 sein, nicht '{text}'");
-        std::process::exit(1);
-      }
-    },
-  };
+  }
   let Some(secret) = env::non_empty("INVITE_SECRET") else {
     eprintln!("INVITE_SECRET ist nicht gesetzt — damit kann kein Link signiert werden");
     std::process::exit(1);
@@ -809,7 +811,7 @@ async fn mint_measure_invite(args: &[String]) -> ! {
     }
   };
   let base = measure::link_base();
-  let invite = measure::new_invite(label, days);
+  let invite = measure::new_invite(name);
   let token = sign_invite(
     &fling_protocol::derive_key(secret.as_bytes(), "invite"),
     &Invite::Measure(invite.clone()),
@@ -817,18 +819,20 @@ async fn mint_measure_invite(args: &[String]) -> ! {
 
   let record = db::InviteRecord {
     id: invite.i.clone(),
-    label: invite.n.clone(),
+    name: invite.n.clone(),
     created_by: 0,
     created_at: now_secs(),
-    expires_at: invite.e,
+    expires_at: None,
     revoked: false,
   };
   if let Err(error) = db.add_invite(record).await {
     eprintln!("Die Einladung konnte nicht gespeichert werden: {error}");
     std::process::exit(1);
   }
-  println!("Bezeichnung: {}", invite.n);
-  println!("Läuft ab: {} (Unix-Sekunden)", invite.e);
+  println!("Einladung: #{}", invite.i);
+  if let Some(name) = invite.n.as_deref() {
+    println!("Name: {name}");
+  }
   println!("Token: {token}");
   println!("Link: {}", measure::link(&base, &token));
   std::process::exit(0);
@@ -836,7 +840,7 @@ async fn mint_measure_invite(args: &[String]) -> ! {
 
 #[tokio::main]
 async fn main() {
-  // `mint-measure-invite <label> [days]` prints a link and exits; no server.
+  // `mint-measure-invite [name]` prints a link and exits; no server.
   let args: Vec<String> = std::env::args().skip(1).collect();
   if args.first().map(String::as_str) == Some("mint-measure-invite") {
     mint_measure_invite(&args[1..]).await;
@@ -952,7 +956,7 @@ async fn main() {
       std::process::exit(1);
     }
   };
-  tracing::info!("Arrow Chess server on http://{addr}");
+  tracing::info!("Fling Chess server on http://{addr}");
   if let Err(error) = axum::serve(listener, router).await {
     eprintln!("server error: {error}");
     std::process::exit(1);
@@ -962,7 +966,6 @@ async fn main() {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use fling_protocol::MeasureInvite;
   use sqlx::PgPool;
 
   /* ---------------------------------------------------------------- *
@@ -1003,10 +1006,24 @@ mod tests {
   async fn store_invite(db: &db::Db, token: &str) {
     db.add_invite(db::InviteRecord {
       id: invite_id(token),
-      label: "Wurf-Test".to_string(),
+      name: Some("Wurf-Test".to_string()),
       created_by: 1,
       created_at: now_secs(),
-      expires_at: now_secs() + 3600,
+      expires_at: None,
+      revoked: false,
+    })
+    .await
+    .expect("invite");
+  }
+
+  /// A legacy invite that still has an expiry in the past.
+  async fn store_expired_invite(db: &db::Db, token: &str) {
+    db.add_invite(db::InviteRecord {
+      id: invite_id(token),
+      name: None,
+      created_by: 1,
+      created_at: now_secs(),
+      expires_at: Some(now_secs() - 1),
       revoked: false,
     })
     .await
@@ -1025,7 +1042,7 @@ mod tests {
   fn invite_token() -> String {
     sign_invite(
       &invite_key(),
-      &Invite::Measure(measure::new_invite("Wurf-Test", 30)),
+      &Invite::Measure(measure::new_invite(Some("Wurf-Test"))),
     )
   }
 
@@ -1292,6 +1309,18 @@ mod tests {
   }
 
   #[sqlx::test(migrations = "./migrations")]
+  async fn without_a_name_in_the_invite_the_upload_keeps_its_own(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let app = measure_app(Some(db.clone()));
+    let token = sign_invite(&invite_key(), &Invite::Measure(measure::new_invite(None)));
+    store_invite(&db, &token).await;
+    let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let rows = db.measurements(None).await.expect("list");
+    assert_eq!(rows[0].name.as_deref(), Some("Testperson"));
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
   async fn upload_stores_the_document_with_upload_block(pool: PgPool) {
     let db = db::Db::from_pool(pool);
     let app = measure_app(Some(db.clone()));
@@ -1315,17 +1344,18 @@ mod tests {
     )
     .expect("json");
     assert_eq!(stored["version"], json!(1));
-    assert_eq!(stored["name"], json!("Testperson"));
+    // the invite names the person: that name wins over the one in the body
+    assert_eq!(stored["name"], json!("Wurf-Test"));
     assert_eq!(stored["throws"].as_array().unwrap().len(), 2);
     assert_eq!(stored["upload"]["invite"], json!(id));
-    assert_eq!(stored["upload"]["label"], json!("Wurf-Test"));
+    assert_eq!(stored["upload"]["name"], json!("Wurf-Test"));
     assert!(stored["upload"]["received"].as_u64().unwrap() > 0);
 
-    let rows = db.measurements().await.expect("list");
+    let rows = db.measurements(None).await.expect("list");
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].id, number);
     assert_eq!(rows[0].invite_id, id);
-    assert_eq!(rows[0].name.as_deref(), Some("Testperson"));
+    assert_eq!(rows[0].name.as_deref(), Some("Wurf-Test"));
     // the size is what was uploaded, not the re-formatted jsonb text
     assert_eq!(rows[0].size_bytes, export_body(2).len() as i64);
   }
@@ -1337,7 +1367,7 @@ mod tests {
       upload_measurement(State(measure_app(Some(db.clone()))), HeaderMap::new(), export_body(1))
         .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
   #[sqlx::test(migrations = "./migrations")]
@@ -1345,7 +1375,7 @@ mod tests {
     let db = db::Db::from_pool(pool);
     let foreign = sign_invite(
       &fling_protocol::derive_key(b"other-secret", "invite"),
-      &Invite::Measure(measure::new_invite("Test", 30)),
+      &Invite::Measure(measure::new_invite(Some("Test"))),
     );
     let response = upload_measurement(
       State(measure_app(Some(db.clone()))),
@@ -1354,27 +1384,24 @@ mod tests {
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
+  /// The token no longer carries an expiry, but a legacy row that still has a
+  /// past one stays closed.
   #[sqlx::test(migrations = "./migrations")]
-  async fn upload_with_expired_invite_is_rejected(pool: PgPool) {
+  async fn upload_with_legacy_expired_invite_is_forbidden(pool: PgPool) {
     let db = db::Db::from_pool(pool);
-    let expired = sign_invite(
-      &invite_key(),
-      &Invite::Measure(MeasureInvite {
-        e: now_secs() - 1,
-        ..measure::new_invite("Test", 30)
-      }),
-    );
+    let token = invite_token();
+    store_expired_invite(&db, &token).await;
     let response = upload_measurement(
       State(measure_app(Some(db.clone()))),
-      bearer(&expired),
+      bearer(&token),
       export_body(1),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
   #[sqlx::test(migrations = "./migrations")]
@@ -1403,7 +1430,7 @@ mod tests {
       let response = upload_measurement(State(app.clone()), bearer(&token), body).await;
       assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
   /// `jsonb` cannot store a NUL character: that is a bad body, not a server
@@ -1414,7 +1441,7 @@ mod tests {
     let token = invite_token();
     store_invite(&db, &token).await;
     let body = Bytes::from_static(
-      br#"{"version":1,"name":"a\u0000b","throws":[{"id":"t1"}]}"#,
+      br#"{"version":1,"name":"x","throws":[{"id":"t\u00001"}]}"#,
     );
     let response = upload_measurement(State(measure_app(Some(db.clone()))), bearer(&token), body).await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -1422,7 +1449,7 @@ mod tests {
     let text = answer.to_string();
     assert!(!text.contains("jsonb"), "{text}");
     assert!(!text.contains("ERROR"), "{text}");
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
   #[tokio::test]
@@ -1455,10 +1482,10 @@ mod tests {
         upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
       assert_eq!(response.status(), StatusCode::CREATED);
     }
-    assert_eq!(db.measurements().await.expect("list").len(), measure::MAX_UPLOADS);
+    assert_eq!(db.measurements(None).await.expect("list").len(), measure::MAX_UPLOADS);
     let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(db.measurements().await.expect("list").len(), measure::MAX_UPLOADS);
+    assert_eq!(db.measurements(None).await.expect("list").len(), measure::MAX_UPLOADS);
   }
 
   #[sqlx::test(migrations = "./migrations")]
@@ -1475,13 +1502,13 @@ mod tests {
     db.revoke_invite(&id).await.expect("revoke");
     let response = upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(db.measurements().await.expect("list").len(), 1);
+    assert_eq!(db.measurements(None).await.expect("list").len(), 1);
 
     // an invite that no admin and no command line ever stored is not accepted
     let unknown = invite_token();
     let response = upload_measurement(State(app), bearer(&unknown), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    assert_eq!(db.measurements().await.expect("list").len(), 1);
+    assert_eq!(db.measurements(None).await.expect("list").len(), 1);
   }
 
   #[tokio::test]

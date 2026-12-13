@@ -1,17 +1,19 @@
-//! "Messungen": the uploaded JSON documents in the database.
+//! "Ergebnisse": the uploaded JSON documents in the database.
 //!
 //! The list reads metadata only — the bodies stay in `jsonb` until somebody
 //! downloads one; the download hands out `body::text` unchanged. The route
 //! takes the numeric id, so there is nothing to sanitise in a path any more.
+//! `?invite=<8 hex>` narrows the list to one invite.
 
-use axum::extract::{Extension, Path as UrlPath, State};
+use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use serde::Deserialize;
 
-use super::{fmt_time, not_configured, render, storage_error, Admin};
+use super::{fmt_time, not_configured, render_measure, storage_error, Admin};
 use crate::auth::Session;
 use crate::db::MeasurementRow;
 use crate::html::escape;
@@ -22,18 +24,47 @@ pub fn router() -> Router<Admin> {
     .route("/admin/measurements/{id}", get(download))
 }
 
-async fn list(State(admin): State<Admin>, Extension(session): Extension<Session>) -> Response {
+#[derive(Deserialize)]
+struct ListQuery {
+  /// Optional filter: the id of one invite (8 hex chars).
+  invite: Option<String>,
+}
+
+/// `^[0-9a-fA-F]{8}$` — anything else is ignored rather than an error.
+fn filter_of(value: Option<&str>) -> Option<String> {
+  let value = value?.trim();
+  (value.len() == 8 && value.chars().all(|c| c.is_ascii_hexdigit()))
+    .then(|| value.to_ascii_lowercase())
+}
+
+async fn list(
+  State(admin): State<Admin>,
+  Extension(session): Extension<Session>,
+  Query(query): Query<ListQuery>,
+) -> Response {
   let Some(db) = admin.storage() else {
     return not_configured();
   };
-  let rows = match db.measurements().await {
+  let filter = filter_of(query.invite.as_deref());
+  let rows = match db.measurements(filter.as_deref()).await {
     Ok(rows) => rows,
     Err(error) => return storage_error(&error),
   };
 
   let mut html = String::new();
+  if let Some(id) = filter.as_deref() {
+    html.push_str(&format!(
+      "<p class=\"muted small\">gefiltert nach #{id} — \
+       <a href=\"/admin/measurements\">alle anzeigen</a></p>",
+      id = escape(id),
+    ));
+  }
   if rows.is_empty() {
-    html.push_str("<p class=\"empty\">Noch keine Messung hochgeladen.</p>");
+    if filter.is_some() {
+      html.push_str("<p class=\"empty\">Keine Messung für diese Einladung.</p>");
+    } else {
+      html.push_str("<p class=\"empty\">Noch keine Messung hochgeladen.</p>");
+    }
   } else {
     html.push_str(&format!(
       "<p class=\"muted small\">{} Messung(en).</p>",
@@ -48,23 +79,25 @@ async fn list(State(admin): State<Admin>, Extension(session): Extension<Session>
     }
     html.push_str("</tbody></table>");
   }
-  render(&session, "measurements", "Messungen", &html).into_response()
+  render_measure(&session, "measurements", "Ergebnisse", &html).into_response()
 }
 
 fn row_html(row: &MeasurementRow) -> String {
   let muted = || "<span class=\"muted\">–</span>".to_string();
+  let invite_name = match row.invite_name.as_deref() {
+    Some(name) if !name.is_empty() => {
+      format!("<div class=\"muted small\">{}</div>", escape(name))
+    }
+    _ => String::new(),
+  };
   format!(
-    "<tr><td><a href=\"/admin/measurements/{id}\">#{id}</a>\
-     <div class=\"muted mono small\">{invite_id}</div></td>\
-     <td>{label}</td><td>{protocol}</td><td>{name}</td>\
+    "<tr><td><a href=\"/admin/measurements/{id}\">#{id}</a></td>\
+     <td><a href=\"/admin/measurements?invite={invite_id}\" class=\"mono\">#{invite_id}</a>\
+     {invite_name}</td>\
+     <td>{protocol}</td><td>{name}</td>\
      <td class=\"num nowrap\">{size}</td><td class=\"nowrap\">{created}</td></tr>",
     id = row.id,
     invite_id = escape(&row.invite_id),
-    label = if row.label.is_empty() {
-      muted()
-    } else {
-      escape(&row.label)
-    },
     protocol = row
       .protocol
       .as_deref()
@@ -137,10 +170,10 @@ mod tests {
   async fn stored(db: &Db) -> i64 {
     db.add_invite(InviteRecord {
       id: "0a1b2c3d".to_string(),
-      label: "Wurf-Test".to_string(),
+      name: Some("<i>Wurf-Test</i>".to_string()),
       created_by: 0,
       created_at: now_secs(),
-      expires_at: now_secs() + 3600,
+      expires_at: None,
       revoked: false,
     })
     .await
@@ -159,6 +192,23 @@ mod tests {
 
   fn admin(db: &Db) -> Admin {
     Admin::for_tests(db.clone(), "https://admin.test", vec![], None)
+  }
+
+  async fn list_html(admin: Admin, invite: Option<&str>) -> (StatusCode, String) {
+    let session = fling_protocol::user_session(7, "tester");
+    let response = list(
+      State(admin),
+      Extension(session),
+      Query(ListQuery {
+        invite: invite.map(str::to_string),
+      }),
+    )
+    .await;
+    let code = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+      .await
+      .expect("body");
+    (code, String::from_utf8(bytes.to_vec()).expect("utf-8"))
   }
 
   #[sqlx::test(migrations = "./migrations")]
@@ -189,25 +239,47 @@ mod tests {
     assert!(text.contains("Tester"), "{text}");
   }
 
-  /// The list shows invite label, protocol, name and size, and escapes
+  /// The list shows invite id and name, protocol, name and size, and escapes
   /// whatever the JSON says.
   #[sqlx::test(migrations = "./migrations")]
-  async fn the_list_shows_label_protocol_name_and_size(pool: PgPool) {
+  async fn the_list_shows_invite_protocol_name_and_size(pool: PgPool) {
     let db = Db::from_pool(pool);
     let id = stored(&db).await;
-    let session = fling_protocol::user_session(7, "tester");
-    let response = list(State(admin(&db)), Extension(session)).await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
-      .await
-      .expect("body");
-    let html = String::from_utf8(bytes.to_vec()).expect("utf-8");
+    let (code, html) = list_html(admin(&db), None).await;
+    assert_eq!(code, StatusCode::OK);
     assert!(html.contains(&format!("href=\"/admin/measurements/{id}\"")));
-    assert!(html.contains("Wurf-Test"));
+    assert!(html.contains("#0a1b2c3d"));
+    assert!(html.contains("&lt;i&gt;Wurf-Test&lt;/i&gt;"), "the name is escaped");
+    assert!(!html.contains("<i>Wurf-Test</i>"));
     assert!(html.contains("guided-v1"));
     assert!(html.contains("&lt;b&gt;Tester&lt;/b&gt;"));
     assert!(!html.contains("<b>Tester</b>"), "escaped only");
     assert!(html.contains("2 kB"));
+    // the tabs are there, "Ergebnisse" is the active one
+    assert!(html.contains("nav class=\"tabs\""));
+    assert!(html.contains("class=\"active\">Ergebnisse</a>"));
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn the_list_can_be_filtered_by_invite(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let id = stored(&db).await;
+    let (_, html) = list_html(admin(&db), Some("0A1B2C3D")).await;
+    assert!(html.contains("gefiltert nach #0a1b2c3d"));
+    assert!(html.contains("alle anzeigen"));
+    assert!(html.contains(&format!("href=\"/admin/measurements/{id}\"")));
+
+    // a filter that matches nothing says so
+    let (_, html) = list_html(admin(&db), Some("ffffffff")).await;
+    assert!(html.contains("gefiltert nach #ffffffff"));
+    assert!(html.contains("Keine Messung für diese Einladung."));
+
+    // an invalid filter is ignored, the list shows everything
+    for invalid in ["abc", "zzzzzzzz", "0a1b2c3d4", "../x"] {
+      let (_, html) = list_html(admin(&db), Some(invalid)).await;
+      assert!(!html.contains("gefiltert nach"), "{invalid}");
+      assert!(html.contains(&format!("href=\"/admin/measurements/{id}\"")), "{invalid}");
+    }
   }
 
   /// Without `DATABASE_URL` there is no storage: the list says so.
@@ -215,7 +287,12 @@ mod tests {
   async fn the_list_without_storage_is_503() {
     let admin = Admin::without_storage(vec![]);
     let session = fling_protocol::user_session(7, "tester");
-    let response = list(State(admin), Extension(session)).await;
+    let response = list(
+      State(admin),
+      Extension(session),
+      Query(ListQuery { invite: None }),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
   }
 }

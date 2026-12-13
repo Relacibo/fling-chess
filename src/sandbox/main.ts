@@ -41,6 +41,7 @@ interface SandboxConfig {
   hints: boolean;
 }
 
+// The key keeps the old name: historischer Präfix, bleibt.
 const STORE_KEY = 'arrowchess:sandbox';
 
 const DEFAULTS: SandboxConfig = {

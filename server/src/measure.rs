@@ -7,7 +7,7 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use fling_protocol::{now_secs, MeasureInvite};
+use fling_protocol::MeasureInvite;
 
 use crate::env;
 
@@ -15,6 +15,8 @@ use crate::env;
 pub const DEFAULT_LINK_BASE: &str = "https://fling-chess.rcbnet.work";
 /// Uploads per invite id (`count(*)` of the measurements of an invite).
 pub const MAX_UPLOADS: usize = 20;
+/// Longest name an invite may carry (the admin form says the same).
+pub const MAX_INVITE_NAME: usize = 40;
 /// Body limit of one upload: a finished guided test is well below 1 MB.
 pub const MAX_UPLOAD_BYTES: usize = 8 * 1024 * 1024;
 /// A guided test has 91 throws; the frontend may grow, this is the hard cap.
@@ -44,12 +46,16 @@ pub fn random_hex(len: usize) -> String {
   out
 }
 
-/// A fresh `MeasureInvite`; the label is cut to the 40 chars the token holds.
-pub fn new_invite(label: &str, days: u64) -> MeasureInvite {
+/// A fresh `MeasureInvite`; the optional name is trimmed and cut to the 40
+/// chars the token holds. An empty name is the same as none.
+pub fn new_invite(name: Option<&str>) -> MeasureInvite {
+  let name = name
+    .map(str::trim)
+    .filter(|name| !name.is_empty())
+    .map(|name| name.chars().take(MAX_INVITE_NAME).collect());
   MeasureInvite {
-    n: label.chars().take(40).collect(),
     i: random_hex(8),
-    e: now_secs() + days.saturating_mul(24 * 60 * 60),
+    n: name,
   }
 }
 
@@ -63,4 +69,25 @@ pub fn link_base() -> String {
 /// The link the test person opens.
 pub fn link(base: &str, token: &str) -> String {
   format!("{base}/measure/?invite={token}")
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn a_new_invite_has_an_id_and_an_optional_trimmed_name() {
+    let anonymous = new_invite(None);
+    assert_eq!(anonymous.i.len(), 8);
+    assert!(anonymous.i.chars().all(|c| c.is_ascii_hexdigit()));
+    assert!(anonymous.n.is_none());
+    // a blank name is no name
+    assert!(new_invite(Some("   ")).n.is_none());
+
+    let named = new_invite(Some("  Wurf-Test Köln  "));
+    assert_eq!(named.n.as_deref(), Some("Wurf-Test Köln"));
+
+    let long = new_invite(Some(&"x".repeat(100)));
+    assert_eq!(long.n.as_deref().map(str::len), Some(MAX_INVITE_NAME));
+  }
 }

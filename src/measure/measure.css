@@ -348,3 +348,9 @@ html.measure-guided .measure-app .panel {
   text-decoration: underline;
   cursor: pointer;
 }
+
+/* name fixed by the invite: visibly not editable */
+input.locked {
+  opacity: 0.7;
+  cursor: not-allowed;
+}

@@ -31,9 +31,11 @@ type Result<T> = std::result::Result<T, String>;
 
 /// `(github_id, login, email, added_by, added_at)` as the columns come back.
 type AdminColumns = (Option<i64>, Option<String>, Option<String>, String, i64);
-/// `(id, invite_id, label, created_at, protocol, name, size_bytes)` of a
+/// `(id, invite_id, invite name, created_at, protocol, name, size_bytes)` of a
 /// measurement joined with its invite.
-type MeasurementColumns = (i64, String, String, i64, Option<String>, Option<String>, i32);
+type MeasurementColumns = (i64, String, Option<String>, i64, Option<String>, Option<String>, i32);
+/// `(id, name, created_by, created_at, expires_at, revoked)` of an invite.
+type InviteColumns = (String, Option<String>, String, i64, Option<i64>, bool);
 
 /// The connection pool plus every query the server makes.
 #[derive(Clone)]
@@ -70,15 +72,18 @@ impl AdminEntry {
 }
 
 /// One invite as the admin backend knows it. The token itself is not stored:
-/// it is re-signed from `id`, `label` and `expires_at`.
+/// it is re-signed from `id` and the optional name.
 #[derive(Clone, Debug)]
 pub struct InviteRecord {
   /// 8 lowercase hex chars, also the id inside the token.
   pub id: String,
-  pub label: String,
+  /// Optional name of the invited person; `None` for legacy rows.
+  pub name: Option<String>,
   pub created_by: u64,
   pub created_at: u64,
-  pub expires_at: u64,
+  /// Only legacy rows still carry an expiry. New invites have none and are
+  /// good until somebody revokes them.
+  pub expires_at: Option<u64>,
   pub revoked: bool,
 }
 
@@ -87,8 +92,8 @@ pub struct InviteRecord {
 pub struct MeasurementRow {
   pub id: i64,
   pub invite_id: String,
-  /// Bezeichnung of the invite, for the "Einladung" column.
-  pub label: String,
+  /// Name of the invite, for the "Einladung" column.
+  pub invite_name: Option<String>,
   pub created_at: u64,
   pub protocol: Option<String>,
   pub name: Option<String>,
@@ -262,8 +267,8 @@ impl Db {
 
   /// Newest first, like the list renders them.
   pub async fn invites(&self) -> Result<Vec<InviteRecord>> {
-    let rows: Vec<(String, String, String, i64, i64, bool)> = sqlx::query_as(
-      "SELECT id, label, created_by, created_at, expires_at, revoked_at IS NOT NULL \
+    let rows: Vec<InviteColumns> = sqlx::query_as(
+      "SELECT id, name, created_by, created_at, expires_at, revoked_at IS NOT NULL \
        FROM measure_invites ORDER BY created_at DESC, id",
     )
     .fetch_all(&self.pool)
@@ -273,12 +278,12 @@ impl Db {
       rows
         .into_iter()
         .map(
-          |(id, label, created_by, created_at, expires_at, revoked)| InviteRecord {
+          |(id, name, created_by, created_at, expires_at, revoked)| InviteRecord {
             id,
-            label,
+            name,
             created_by: text_id(&created_by),
             created_at: unsecs(created_at),
-            expires_at: unsecs(expires_at),
+            expires_at: expires_at.map(unsecs),
             revoked,
           },
         )
@@ -286,20 +291,21 @@ impl Db {
     )
   }
 
-  /// Stores the invite, or updates it when the id is already known.
+  /// Stores the invite, or updates it when the id is already known. `expires_at`
+  /// is `None` for new invites; only legacy rows (and tests) carry one.
   pub async fn add_invite(&self, record: InviteRecord) -> Result<()> {
     sqlx::query(
-      "INSERT INTO measure_invites (id, label, created_by, created_at, expires_at) \
+      "INSERT INTO measure_invites (id, name, created_by, created_at, expires_at) \
        VALUES ($1, $2, $3, $4, $5) \
-       ON CONFLICT (id) DO UPDATE SET label = EXCLUDED.label, \
+       ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, \
          created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at, \
          expires_at = EXCLUDED.expires_at",
     )
     .bind(&record.id)
-    .bind(&record.label)
+    .bind(&record.name)
     .bind(id_text(record.created_by))
     .bind(secs(record.created_at))
-    .bind(secs(record.expires_at))
+    .bind(record.expires_at.map(secs))
     .execute(&self.pool)
     .await
     .map_err(failed)?;
@@ -346,13 +352,16 @@ impl Db {
   }
 
   /// The list of the admin page: metadata only, the bodies stay in the
-  /// database until somebody downloads one.
-  pub async fn measurements(&self) -> Result<Vec<MeasurementRow>> {
+  /// database until somebody downloads one. `invite_id` limits the list to one
+  /// invite (`None` = all).
+  pub async fn measurements(&self, invite_id: Option<&str>) -> Result<Vec<MeasurementRow>> {
     let rows: Vec<MeasurementColumns> = sqlx::query_as(
-        "SELECT m.id, m.invite_id, i.label, m.created_at, m.protocol, m.name, m.size_bytes \
+        "SELECT m.id, m.invite_id, i.name, m.created_at, m.protocol, m.name, m.size_bytes \
          FROM measurements m JOIN measure_invites i ON i.id = m.invite_id \
+         WHERE $1::text IS NULL OR m.invite_id = $1 \
          ORDER BY m.created_at DESC, m.id DESC",
       )
+      .bind(invite_id)
       .fetch_all(&self.pool)
       .await
       .map_err(failed)?;
@@ -360,10 +369,10 @@ impl Db {
       rows
         .into_iter()
         .map(
-          |(id, invite_id, label, created_at, protocol, name, size_bytes)| MeasurementRow {
+          |(id, invite_id, invite_name, created_at, protocol, name, size_bytes)| MeasurementRow {
             id,
             invite_id,
-            label,
+            invite_name,
             created_at: unsecs(created_at),
             protocol,
             name,
@@ -389,7 +398,7 @@ impl Db {
   /// limit.
   pub async fn insert_measurement(&self, new: NewMeasurement) -> std::result::Result<i64, UploadError> {
     let mut tx = self.pool.begin().await.map_err(storage)?;
-    let invite: Option<(i64, Option<i64>)> = sqlx::query_as(
+    let invite: Option<(Option<i64>, Option<i64>)> = sqlx::query_as(
       "SELECT expires_at, revoked_at FROM measure_invites WHERE id = $1 FOR UPDATE",
     )
     .bind(&new.invite_id)
@@ -397,11 +406,12 @@ impl Db {
     .await
     .map_err(storage)?;
     // unknown invites count as invalid: nothing is accepted that no admin (and
-    // no `mint-measure-invite`) ever stored
+    // no `mint-measure-invite`) ever stored. An invite without an expiry is
+    // good until it is revoked.
     let Some((expires_at, revoked_at)) = invite else {
       return Err(UploadError::Forbidden);
     };
-    if revoked_at.is_some() || expires_at <= now_secs() {
+    if revoked_at.is_some() || expires_at.is_some_and(|expires_at| expires_at <= now_secs()) {
       return Err(UploadError::Forbidden);
     }
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM measurements WHERE invite_id = $1")
@@ -493,6 +503,18 @@ mod tests {
     }
   }
 
+  /// A new-style invite: optional name, no expiry.
+  fn invite(id: &str, name: Option<&str>, created_at: u64) -> InviteRecord {
+    InviteRecord {
+      id: id.to_string(),
+      name: name.map(str::to_string),
+      created_by: 7,
+      created_at,
+      expires_at: None,
+      revoked: false,
+    }
+  }
+
   #[test]
   fn entry_keys_are_stable() {
     assert_eq!(entry(4711).key(), "github:4711");
@@ -567,20 +589,15 @@ mod tests {
   #[sqlx::test(migrations = "./migrations")]
   async fn invites_are_listed_and_revoked(pool: PgPool) {
     let db = Db::from_pool(pool);
-    let invite = |id: &str, created_at: u64| InviteRecord {
-      id: id.to_string(),
-      label: "Test".to_string(),
-      created_by: 7,
-      created_at,
-      expires_at: 1_000,
-      revoked: false,
-    };
-    db.add_invite(invite("aaaaaaaa", 1)).await.expect("first");
-    db.add_invite(invite("bbbbbbbb", 2)).await.expect("second");
+    db.add_invite(invite("aaaaaaaa", Some("Anna"), 1)).await.expect("first");
+    db.add_invite(invite("bbbbbbbb", None, 2)).await.expect("second");
     let listed = db.invites().await.expect("list");
     assert_eq!(listed.len(), 2);
     assert_eq!(listed[0].id, "bbbbbbbb", "newest first");
     assert_eq!(listed[0].created_by, 7);
+    assert_eq!(listed[0].name, None, "no name, no expiry");
+    assert_eq!(listed[0].expires_at, None);
+    assert_eq!(listed[1].name.as_deref(), Some("Anna"));
 
     assert!(!db.is_revoked("aaaaaaaa").await.expect("open"));
     assert!(!db.is_revoked("ffffffff").await.expect("unknown"));
@@ -593,16 +610,9 @@ mod tests {
   #[sqlx::test(migrations = "./migrations")]
   async fn the_upload_limit_is_per_invite(pool: PgPool) {
     let db = Db::from_pool(pool);
-    db.add_invite(InviteRecord {
-      id: "aaaaaaaa".to_string(),
-      label: "Test".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() + 3600,
-      revoked: false,
-    })
-    .await
-    .expect("invite");
+    db.add_invite(invite("aaaaaaaa", Some("Test"), 1))
+      .await
+      .expect("invite");
     let body = serde_json::json!({ "version": 1, "throws": [{ "id": "t1" }] });
     for _ in 0..MAX_UPLOADS {
       let id = db
@@ -632,16 +642,9 @@ mod tests {
     assert_eq!(db.upload_counts().await.expect("counts")["aaaaaaaa"], 20);
 
     // another invite is unaffected
-    db.add_invite(InviteRecord {
-      id: "bbbbbbbb".to_string(),
-      label: "Andere".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() + 3600,
-      revoked: false,
-    })
-    .await
-    .expect("invite");
+    db.add_invite(invite("bbbbbbbb", Some("Andere"), 1))
+      .await
+      .expect("invite");
     assert!(db
       .insert_measurement(NewMeasurement {
         invite_id: "bbbbbbbb".to_string(),
@@ -655,6 +658,8 @@ mod tests {
       .is_ok());
   }
 
+  /// An invite without `expires_at` never runs out; only a legacy row whose
+  /// date has passed is refused (on top of unknown and revoked ones).
   #[sqlx::test(migrations = "./migrations")]
   async fn unknown_revoked_and_expired_invites_are_forbidden(pool: PgPool) {
     let db = Db::from_pool(pool);
@@ -672,13 +677,10 @@ mod tests {
       Err(UploadError::Forbidden)
     ));
 
+    // a legacy invite whose deadline has passed
     db.add_invite(InviteRecord {
-      id: "aaaaaaaa".to_string(),
-      label: "Test".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() - 1,
-      revoked: false,
+      expires_at: Some(fling_protocol::now_secs() - 1),
+      ..invite("aaaaaaaa", Some("Alt"), 1)
     })
     .await
     .expect("invite");
@@ -687,16 +689,11 @@ mod tests {
       Err(UploadError::Forbidden)
     ));
 
-    db.add_invite(InviteRecord {
-      id: "bbbbbbbb".to_string(),
-      label: "Test".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() + 3600,
-      revoked: false,
-    })
-    .await
-    .expect("invite");
+    // a new invite is good until it is revoked
+    db.add_invite(invite("bbbbbbbb", None, 1))
+      .await
+      .expect("invite");
+    assert!(db.insert_measurement(upload("bbbbbbbb")).await.is_ok());
     db.revoke_invite("bbbbbbbb").await.expect("revoked");
     assert!(matches!(
       db.insert_measurement(upload("bbbbbbbb")).await,
@@ -707,16 +704,9 @@ mod tests {
   #[sqlx::test(migrations = "./migrations")]
   async fn a_body_that_jsonb_rejects_is_the_clients_fault(pool: PgPool) {
     let db = Db::from_pool(pool);
-    db.add_invite(InviteRecord {
-      id: "aaaaaaaa".to_string(),
-      label: "Test".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() + 3600,
-      revoked: false,
-    })
-    .await
-    .expect("invite");
+    db.add_invite(invite("aaaaaaaa", Some("Test"), 1))
+      .await
+      .expect("invite");
     // PostgreSQL's jsonb cannot store a NUL character
     let body: Value = serde_json::from_str("{\"name\":\"a\\u0000b\"}").expect("json");
     let result = db
@@ -731,22 +721,15 @@ mod tests {
       .await;
     assert!(matches!(result, Err(UploadError::InvalidBody)), "{result:?}");
     // nothing was stored
-    assert!(db.measurements().await.expect("list").is_empty());
+    assert!(db.measurements(None).await.expect("list").is_empty());
   }
 
   #[sqlx::test(migrations = "./migrations")]
   async fn measurements_are_listed_without_their_body(pool: PgPool) {
     let db = Db::from_pool(pool);
-    db.add_invite(InviteRecord {
-      id: "aaaaaaaa".to_string(),
-      label: "Wurf-Test".to_string(),
-      created_by: 0,
-      created_at: 1,
-      expires_at: fling_protocol::now_secs() + 3600,
-      revoked: false,
-    })
-    .await
-    .expect("invite");
+    db.add_invite(invite("aaaaaaaa", Some("Wurf-Test"), 1))
+      .await
+      .expect("invite");
     let id = db
       .insert_measurement(NewMeasurement {
         invite_id: "aaaaaaaa".to_string(),
@@ -758,13 +741,16 @@ mod tests {
       })
       .await
       .expect("upload");
-    let listed = db.measurements().await.expect("list");
+    let listed = db.measurements(None).await.expect("list");
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, id);
-    assert_eq!(listed[0].label, "Wurf-Test");
+    assert_eq!(listed[0].invite_name.as_deref(), Some("Wurf-Test"));
     assert_eq!(listed[0].protocol.as_deref(), Some("guided-v1"));
     assert_eq!(listed[0].name.as_deref(), Some("Testperson"));
     assert_eq!(listed[0].size_bytes, 1234);
+    // the filter narrows the list to one invite
+    assert_eq!(db.measurements(Some("aaaaaaaa")).await.expect("list").len(), 1);
+    assert!(db.measurements(Some("ffffffff")).await.expect("list").is_empty());
     // the download gets the document back as text
     let body = db.measurement_body(id).await.expect("body").expect("stored");
     assert!(body.contains("Testperson"), "{body}");

@@ -288,14 +288,19 @@ impl RoomRole {
 }
 
 /// Permission to upload measurement data (`/measure/?invite=<token>`).
+///
+/// A measurement invite has **no expiry**: it is good until an admin revokes it
+/// (the upload route checks `measure_invites.revoked_at`). The token only names
+/// the invite and, optionally, the person it was created for.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MeasureInvite {
-  /// Label of the campaign, max 40 chars.
-  pub n: String,
-  /// Random id, 8 hex chars; also used for the file names on the server.
+  /// Random id, 8 hex chars; the invite is identified by it everywhere.
   pub i: String,
-  /// Expiry, unix seconds.
-  pub e: u64,
+  /// Optional name of the invited person, max 40 chars. Set by the admin and
+  /// fixed: the measure page shows it read-only and the upload route stores it
+  /// instead of whatever name the body carries.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub n: Option<String>,
 }
 
 /// Permission to join one game: the seat `r` or only watch.
@@ -313,7 +318,7 @@ pub struct RoomInvite {
 pub const ROOM_INVITE_TTL_SECS: u64 = 24 * 60 * 60;
 
 /// A signed invitation. One envelope, the kind is the `k` field:
-/// `{"k":"measure","n":…,"i":…,"e":…}` or
+/// `{"k":"measure","i":…,"n":…}` or
 /// `{"k":"room","g":…,"r":"W"|"B"|"spectator","e":…}`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "k", rename_all = "lowercase")]
@@ -326,15 +331,18 @@ pub fn sign_invite(secret: &[u8], invite: &Invite) -> String {
   sign_payload(secret, invite)
 }
 
-/// Verifies signature and expiry; the caller then names the kind it expects
-/// (via [`Invite::measure`] / [`Invite::room`], or the two functions below).
+/// Verifies signature and — for room invitations — the expiry; the caller then
+/// names the kind it expects (via [`Invite::measure`] / [`Invite::room`], or the
+/// two functions below).
+///
+/// Measurement invitations carry no expiry: they stay valid until an admin
+/// revokes them, which only the database can tell.
 pub fn verify_invite(secret: &[u8], value: &str) -> Option<Invite> {
   let invite: Invite = verify_signed(secret, value)?;
-  let expiry = match &invite {
-    Invite::Measure(invite) => invite.e,
-    Invite::Room(invite) => invite.e,
-  };
-  (expiry >= now_secs()).then_some(invite)
+  match &invite {
+    Invite::Measure(_) => Some(invite),
+    Invite::Room(room) => (room.e >= now_secs()).then_some(invite),
+  }
 }
 
 impl Invite {
@@ -606,9 +614,8 @@ mod tests {
 
   fn measure() -> Invite {
     Invite::Measure(MeasureInvite {
-      n: "Wurf-Test".to_string(),
       i: "0a1b2c3d".to_string(),
-      e: now_secs() + 60,
+      n: Some("Wurf-Test".to_string()),
     })
   }
 
@@ -624,9 +631,52 @@ mod tests {
   fn measure_invite_roundtrip() {
     let value = sign_invite(SECRET, &measure());
     let parsed = verify_measure_invite(SECRET, &value).expect("valid invite");
-    assert_eq!(parsed.n, "Wurf-Test");
+    assert_eq!(parsed.n.as_deref(), Some("Wurf-Test"));
     assert_eq!(parsed.i, "0a1b2c3d");
     assert!(verify_room_invite(SECRET, &value, "abcd1234").is_none());
+  }
+
+  /// A measurement invite has no expiry (`e`): it is good until an admin
+  /// revokes it, so the signature alone decides.
+  #[test]
+  fn a_measure_invite_needs_no_expiry_and_has_none() {
+    let value = sign_invite(SECRET, &measure());
+    let payload = URL_SAFE_NO_PAD
+      .decode(value.split_once('.').unwrap().0)
+      .expect("payload");
+    let payload = String::from_utf8(payload).expect("utf-8");
+    assert!(!payload.contains("\"e\""), "{payload}");
+    assert!(verify_measure_invite(SECRET, &value).is_some());
+    assert!(verify_invite(SECRET, &value).is_some());
+
+    // the name is optional and stays out of the payload when it is missing
+    let anonymous = sign_invite(
+      SECRET,
+      &Invite::Measure(MeasureInvite {
+        i: "0a1b2c3d".to_string(),
+        n: None,
+      }),
+    );
+    let payload = URL_SAFE_NO_PAD
+      .decode(anonymous.split_once('.').unwrap().0)
+      .expect("payload");
+    let payload = String::from_utf8(payload).expect("utf-8");
+    assert!(!payload.contains("\"n\""), "{payload}");
+    let parsed = verify_measure_invite(SECRET, &anonymous).expect("valid invite");
+    assert_eq!(parsed.i, "0a1b2c3d");
+    assert!(parsed.n.is_none());
+  }
+
+  /// Tokens minted before the change still carry `e`; they keep working, the
+  /// field is simply ignored.
+  #[test]
+  fn an_old_measure_invite_with_an_expiry_still_verifies() {
+    let payload = serde_json::json!({
+      "k": "measure", "n": "Wurf-Test", "i": "0a1b2c3d", "e": now_secs() - 1
+    });
+    let value = sign_payload(SECRET, &payload);
+    let parsed = verify_measure_invite(SECRET, &value).expect("no expiry any more");
+    assert_eq!(parsed.i, "0a1b2c3d");
   }
 
   #[test]
@@ -664,19 +714,7 @@ mod tests {
   }
 
   #[test]
-  fn expired_invites_are_rejected() {
-    let value = sign_invite(
-      SECRET,
-      &Invite::Measure(MeasureInvite {
-        e: now_secs() - 1,
-        ..match measure() {
-          Invite::Measure(invite) => invite,
-          Invite::Room(_) => unreachable!(),
-        }
-      }),
-    );
-    assert!(verify_invite(SECRET, &value).is_none());
-
+  fn an_expired_room_invite_is_rejected() {
     let value = sign_invite(
       SECRET,
       &Invite::Room(RoomInvite {

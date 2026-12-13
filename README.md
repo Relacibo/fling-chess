@@ -1,4 +1,4 @@
-# Arrow Chess
+# Fling Chess
 
 Prototyp fürs „schnellere Ziehen“: Die gezogene Figur klebt **nicht** am Cursor.
 Sie wird zum Ghost, und das Zielfeld wird hervorgehoben — kein Pfeil, keine
@@ -256,7 +256,8 @@ den Button **Ergebnis hochladen**: derselbe JSON-Payload wie beim Export geht an
 legt ihn mit einem zusätzlichen Feld `upload` in der Tabelle `measurements` ab.
 Der Token verschwindet beim Laden aus der Adresszeile, der Download bleibt als
 Fallback (und nach einem Fehler) immer da. Ohne Einladungslink ändert sich
-nichts.
+nichts. Trägt die Einladung einen Namen, füllt die Seite das Namensfeld damit
+vor (nur als Vorschlag, änderbar).
 
 Der Server braucht dafür:
 
@@ -271,20 +272,22 @@ Einen Link erzeugt das Server-Binary selbst (liest `INVITE_SECRET` und
 Einladung in die Datenbank ein):
 
 ```bash
-cargo run --manifest-path server/Cargo.toml -- mint-measure-invite wurf-test 30
-docker compose exec fling-chess arrow-chess-server mint-measure-invite wurf-test 30
+cargo run --manifest-path server/Cargo.toml -- mint-measure-invite
+docker compose exec fling-chess fling-chess-server mint-measure-invite "Anna"
 ```
 
-Das zweite Argument sind die Tage bis zum Ablauf (Standard 30). Pro Invite-ID
-sind höchstens 20 Messungen erlaubt, der Body darf 8 MB groß sein (1–2000
-Würfe); Zählung und Einfügen laufen in einer Transaktion, damit zwei parallele
-Uploads das Limit nicht überschreiten können. Der Body muss ein JSON-Objekt mit
-`version: 1` und `throws` sein und wird als `jsonb` gespeichert.
+Das optionale Argument ist der Name der eingeladenen Person (max. 40 Zeichen);
+ohne Namen zählt allein die id der Einladung. Ein Ablaufdatum gibt es nicht
+mehr: Der Link gilt, bis ein Admin ihn widerruft. Pro Invite-ID sind höchstens
+20 Messungen erlaubt, der Body darf 8 MB groß sein (1–2000 Würfe); Zählung und
+Einfügen laufen in einer Transaktion, damit zwei parallele Uploads das Limit
+nicht überschreiten können. Der Body muss ein JSON-Objekt mit `version: 1` und
+`throws` sein und wird als `jsonb` gespeichert.
 
 Eine Einladung muss in der Datenbank stehen: `POST /api/measurements` antwortet
-**403** für unbekannte, widerrufene und abgelaufene Einladungen. Bequemer als
-über die Kommandozeile geht das direkt in der Verwaltung: ein Formular erzeugt
-den Link, ein Button widerruft ihn.
+**403** für unbekannte, widerrufene und (Alt-Einladungen mit) abgelaufenem
+Datum. Bequemer als über die Kommandozeile geht das direkt in der Verwaltung:
+ein Formular erzeugt den Link, ein Button widerruft ihn.
 
 ## Login und Admin-Backend
 
@@ -372,29 +375,43 @@ sind in der Oberfläche nicht entfernbar, und niemand kann sich selbst entfernen
 
 ### Einladungen, Messungen, Admins
 
+Die Verwaltung hat oben zwei Bereiche: **Messungen** und **Admins**.
+„Messungen“ hat zwei Reiter, **Einladungen** (`/admin/invites`, auch die
+Startseite von `/admin`) und **Ergebnisse** (`/admin/measurements`).
+
 **Einladungen** erzeugt einen `MeasureInvite`-Token mit `INVITE_SECRET` (gleiche
 Link-Basis `MEASURE_LINK_BASE` wie `mint-measure-invite`) und trägt ihn in die
-Tabelle `measure_invites` ein: Bezeichnung (max. 40 Zeichen), Gültigkeit 1–365
-Tage (Standard 30), Uploads pro Link, Status und der Link mit Kopier-Button.
+Tabelle `measure_invites` ein: die id (`#b24c52c0`, überall sichtbar) und
+optional der Name der eingeladenen Person (max. 40 Zeichen, füllt nur das
+Namensfeld der Messseite vor). Ein Ablaufdatum gibt es nicht: Der Link gilt, bis
+du ihn widerrufst. Die Tabelle zeigt Name, wer ihn erzeugt hat (GitHub-Login,
+`Kommandozeile` für `created_by: 0`), das Datum, die Zahl der Uploads (verlinkt
+auf die gefilterte Ergebnisliste), den Status (Aktiv/Widerrufen; Alt-Einträge
+mit abgelaufenem Datum sagen „Abgelaufen“) und den Link mit Kopier-Button.
 **Widerrufen** setzt `revoked_at`; `POST /api/measurements` antwortet dann mit
-**403**. Unbekannte, widerrufene und abgelaufene Einladungen werden abgelehnt —
+**403**. Unbekannte und widerrufene Einladungen werden abgelehnt —
 `mint-measure-invite` trägt seine Einladung deshalb in die Datenbank ein
 (`created_by: 0`).
 
-**Messungen** listet die Zeilen aus `measurements` (neueste zuerst) mit ID,
-Einladung, Protokoll, Name, Größe und Datum; `GET /admin/measurements/<id>`
-liefert das gespeicherte JSON als `application/json` mit
+**Ergebnisse** listet die Zeilen aus `measurements` (neueste zuerst) mit ID,
+Einladung (`#id` und Name), Protokoll, Name, Größe und Datum;
+`?invite=<8 hex>` filtert auf eine Einladung (der Hinweis über der Liste führt
+zurück zu allen), `GET /admin/measurements/<id>` liefert das gespeicherte JSON
+als `application/json` mit
 `Content-Disposition: attachment; filename="measurement-<id>.json"`. Die Route
 nimmt nur die numerische ID, alles andere ist 404.
 
-Das Schema steht in `server/migrations/0001_init.sql` und wird beim Start
-angewendet (`sqlx::migrate!`, eingebettet in das Binary):
+Das Schema steht in `server/migrations/` und wird beim Start angewendet
+(`sqlx::migrate!`, eingebettet in das Binary); `0002_invite_name.sql` macht aus
+`label` den optionalen `name` und `expires_at` nullable, ohne die schon
+eingespielte `0001_init.sql` anzufassen:
 
 - `admins` — `github_id` (unique, null bis zur E-Mail-Bindung), `login`,
   `email` (unique, klein geschrieben), `added_by`, `added_at`
   (`CHECK (github_id IS NOT NULL OR email IS NOT NULL)`)
-- `measure_invites` — `id` (die Invite-ID aus dem Token), `label`, `created_by`,
-  `created_at`, `expires_at`, `revoked_at`
+- `measure_invites` — `id` (die Invite-ID aus dem Token), `name` (optional),
+  `created_by`, `created_at`, `expires_at` (nur noch bei Alt-Einträgen gesetzt),
+  `revoked_at`
 - `measurements` — `id` (bigserial), `invite_id` (FK), `created_at`,
   `protocol`, `name`, `size_bytes`, `body` (jsonb), Indizes auf `invite_id` und
   `created_at`
@@ -492,7 +509,7 @@ cd matchmaker && cargo run
 # Dev-Fallbacks
 
 # Terminal 3 – Vite mit Proxy für /api, /ws und /queue
-ARROW_CHESS_MM=http://127.0.0.1:8081 npm run dev
+FLING_CHESS_MM=http://127.0.0.1:8081 npm run dev
 # → http://localhost:5173/ (Spiel), /prototype.html, /sandbox/
 ```
 
@@ -512,9 +529,9 @@ Der Server liefert `dist/` selbst aus, sobald der Ordner existiert (gesucht wird
 `./dist` und `../dist`, damit `cd server && cargo run` genauso funktioniert).
 `PORT` überschreibt den Port (Default 8080). Der Vite-Proxy zeigt auf
 `http://127.0.0.1:8080` und für `/api/guest`, `/api/rooms` und `/queue` auf
-`ARROW_CHESS_MM` (Standard: dieselbe Adresse wie `ARROW_CHESS_SERVER`; lokal
-also `ARROW_CHESS_MM=http://127.0.0.1:8081`, wenn der Matchmaker mitläuft); mit
-`ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev` lässt er sich umbiegen.
+`FLING_CHESS_MM` (Standard: dieselbe Adresse wie `FLING_CHESS_SERVER`; lokal
+also `FLING_CHESS_MM=http://127.0.0.1:8081`, wenn der Matchmaker mitläuft); mit
+`FLING_CHESS_SERVER=http://127.0.0.1:8098 npm run dev` lässt er sich umbiegen.
 
 Ist Port 8080 schon belegt (auf diesem Rechner läuft dort z. B. ein
 `npx serve`), einfach einen anderen nehmen — Server und Proxy müssen zusammen
@@ -522,7 +539,7 @@ passen:
 
 ```bash
 PORT=8098 cargo run --release            # im server/-Ordner
-ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
+FLING_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
 ```
 
 ### Spielen
@@ -829,9 +846,9 @@ offenlegen.
   configured“**. Eine gesetzte, aber nicht erreichbare Datenbank bricht den Start
   dagegen ab.
 - **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
-  `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`) und `/api/guest`,
-  `/api/rooms` sowie `/queue` an `ARROW_CHESS_MM` (Standard: dieselbe Adresse —
-  lokal also `ARROW_CHESS_MM=http://127.0.0.1:8081` setzen, wenn der Matchmaker
+  `FLING_CHESS_SERVER` (Standard `http://127.0.0.1:8080`) und `/api/guest`,
+  `/api/rooms` sowie `/queue` an `FLING_CHESS_MM` (Standard: dieselbe Adresse —
+  lokal also `FLING_CHESS_MM=http://127.0.0.1:8081` setzen, wenn der Matchmaker
   mitläuft). Lokal liefert der Release-Server `dist/` noch selbst aus
   (ServeDir-Fallback), in Produktion macht das `fling-chess-web`.
 

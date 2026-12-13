@@ -154,14 +154,14 @@ async function main() {
   const root = new URL('..', import.meta.url).pathname;
   const build = spawnSync(
     'cargo',
-    ['build', '--quiet', '-p', 'arrow-chess-server', '-p', 'fling-matchmaker'],
+    ['build', '--quiet', '-p', 'fling-chess-server', '-p', 'fling-matchmaker'],
     { cwd: root, stdio: 'inherit' },
   );
   if (build.status !== 0) {
     console.error('cargo build failed');
     process.exit(1);
   }
-  const game = spawn(`${root}target/debug/arrow-chess-server`, [], {
+  const game = spawn(`${root}target/debug/fling-chess-server`, [], {
     env: { ...env, PORT: String(GAME_PORT) },
     stdio: ['ignore', 'ignore', 'inherit'],
   });

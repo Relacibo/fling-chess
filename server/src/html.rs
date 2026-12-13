@@ -23,6 +23,13 @@ pub fn escape(value: &str) -> String {
 /// One entry of the top navigation: key for the active state, target, label.
 pub type NavItem = (&'static str, &'static str, &'static str);
 
+/// The second level below the header: the tabs of an area ("Messungen" has
+/// "Einladungen" and "Ergebnisse").
+pub struct SubNav<'a> {
+  pub items: &'a [NavItem],
+  pub active: &'a str,
+}
+
 const STYLE: &str = r#"
 :root{color-scheme:dark;--bg:#0e1116;--panel:#161b22;--line:#242c36;--text:#e6edf3;--muted:#8b949e;--accent:#4d9fff;--ok:#3fb950;--warn:#d29922;--bad:#f85149}
 *{box-sizing:border-box}
@@ -34,6 +41,10 @@ header.bar a{color:var(--muted);text-decoration:none;padding-bottom:2px;border-b
 header.bar a:hover{color:var(--text)}
 header.bar a.active{color:var(--text);border-bottom-color:var(--accent)}
 header.bar form{margin:0 0 0 auto}
+nav.tabs{display:flex;gap:.15rem;padding:0 1.25rem;background:var(--panel);border-bottom:1px solid var(--line)}
+nav.tabs a{color:var(--muted);text-decoration:none;padding:.55rem .85rem;margin-bottom:-1px;border-bottom:2px solid transparent}
+nav.tabs a:hover{color:var(--text)}
+nav.tabs a.active{color:var(--text);border-bottom-color:var(--accent)}
 button.link{background:none;border:0;padding:0;color:var(--muted);cursor:pointer;font:inherit}
 button.link:hover{color:var(--text)}
 main{max-width:70rem;margin:0 auto;padding:1.4rem 1.25rem 4rem}
@@ -72,25 +83,41 @@ label.inline{flex-direction:row;align-items:center;gap:.4rem}
 .empty{color:var(--muted);padding:.6rem 0}
 "#;
 
-/// A page with navigation and the "angemeldet als" line — the admin layout.
-pub fn page(nav: &[NavItem], active: &str, login: &str, title: &str, body: &str) -> String {
-  let nav: String = nav
+fn links(items: &[NavItem], active: &str) -> String {
+  items
     .iter()
     .map(|(key, href, label)| {
       let class = if *key == active { " class=\"active\"" } else { "" };
       format!("<a href=\"{href}\"{class}>{label}</a>")
     })
-    .collect();
+    .collect()
+}
+
+/// A page with navigation and the "angemeldet als" line — the admin layout.
+/// `sub` renders the tab row of an area below the header.
+pub fn page(
+  nav: &[NavItem],
+  active: &str,
+  sub: Option<SubNav>,
+  login: &str,
+  title: &str,
+  body: &str,
+) -> String {
+  let nav = links(nav, active);
+  let sub = match sub {
+    Some(SubNav { items, active }) => format!("<nav class=\"tabs\">{}</nav>", links(items, active)),
+    None => String::new(),
+  };
   format!(
     "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-     <meta name=\"robots\" content=\"noindex\"><title>{title} · Arrow Chess Verwaltung</title>\
+     <meta name=\"robots\" content=\"noindex\"><title>{title} · Fling Chess Verwaltung</title>\
      <style>{STYLE}</style></head><body>\
-     <header class=\"bar\"><span class=\"brand\">Arrow Chess</span><nav>{nav}</nav>\
+     <header class=\"bar\"><span class=\"brand\">Fling Chess</span><nav>{nav}</nav>\
      <span class=\"muted small\">angemeldet als <strong>{login}</strong></span>\
      <form method=\"post\" action=\"/auth/logout\">\
      <button class=\"link\" type=\"submit\">Abmelden</button></form>\
-     </header><main><h1>{title}</h1>{body}</main></body></html>",
+     </header>{sub}<main><h1>{title}</h1>{body}</main></body></html>",
     title = escape(title),
     login = escape(login),
   )
@@ -101,7 +128,7 @@ pub fn bare_page(title: &str, body: &str) -> String {
   format!(
     "<!doctype html><html lang=\"de\"><head><meta charset=\"utf-8\">\
      <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
-     <meta name=\"robots\" content=\"noindex\"><title>{title} · Arrow Chess Verwaltung</title>\
+     <meta name=\"robots\" content=\"noindex\"><title>{title} · Fling Chess Verwaltung</title>\
      <style>{STYLE}</style></head><body><main><h1>{title}</h1>{body}</main></body></html>",
     title = escape(title),
   )
@@ -125,11 +152,30 @@ mod tests {
   #[test]
   fn the_layout_escapes_the_login() {
     let nav: [NavItem; 1] = [("invites", "/admin/invites", "Einladungen")];
-    let html = page(&nav, "invites", "<b>x</b>", "Einladungen", "<p>ok</p>");
+    let html = page(&nav, "invites", None, "<b>x</b>", "Einladungen", "<p>ok</p>");
     assert!(html.contains("&lt;b&gt;x&lt;/b&gt;"));
     assert!(!html.contains("<b>x</b>"));
     assert!(html.contains("class=\"active\""));
     // the logout form posts to the login module, not into the admin area
     assert!(html.contains("action=\"/auth/logout\""));
+    // no tabs without a sub navigation
+    assert!(!html.contains("nav class=\"tabs\""));
+  }
+
+  #[test]
+  fn a_sub_navigation_renders_as_tabs_with_the_active_one_marked() {
+    let nav: [NavItem; 1] = [("measurements", "/admin/invites", "Messungen")];
+    let tabs: [NavItem; 2] = [
+      ("invites", "/admin/invites", "Einladungen"),
+      ("measurements", "/admin/measurements", "Ergebnisse"),
+    ];
+    let sub = SubNav {
+      items: &tabs,
+      active: "measurements",
+    };
+    let html = page(&nav, "measurements", Some(sub), "chef", "Ergebnisse", "");
+    assert!(html.contains("nav class=\"tabs\""));
+    assert!(html.contains("<a href=\"/admin/measurements\" class=\"active\">Ergebnisse</a>"));
+    assert!(html.contains("<a href=\"/admin/invites\">Einladungen</a>"));
   }
 }
