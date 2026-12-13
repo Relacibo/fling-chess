@@ -45,6 +45,7 @@ const linkEl = document.getElementById('link') as HTMLInputElement;
 const copyEl = document.getElementById('copy') as HTMLButtonElement;
 const openEl = document.getElementById('open') as HTMLButtonElement;
 const lobbyHint = document.getElementById('lobbyHint') as HTMLParagraphElement;
+const barrierHint = document.getElementById('barrierHint') as HTMLParagraphElement;
 const resumeRow = document.getElementById('resumeRow') as HTMLDivElement;
 const resumeGameEl = document.getElementById('resumeGame') as HTMLElement;
 const resumeButton = document.getElementById('resumeButton') as HTMLButtonElement;
@@ -520,6 +521,15 @@ function paintHud(): void {
   } else {
     statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
   }
+  const defending =
+    state.status === 'playing' && seat !== 'spec' && state.turn !== seat;
+  barrierHint.hidden = !defending;
+  if (defending) {
+    barrierHint.textContent = state.barrier
+      ? 'Barriere steht – neu ziehen ersetzt sie'
+      : 'Du verteidigst: kurz ziehen = Barriere (Kante oder Diagonale)';
+  }
+
   afterGameEl.hidden = state.status !== 'over';
   // no inviting into a finished game
   shareEl.hidden = !roomLink || state.status === 'over';

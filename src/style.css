@@ -1173,3 +1173,15 @@ html.online .clocks .clock-name {
 .overlay .barrier-preview.is-hidden {
   display: none;
 }
+
+/* Hint for the defending player: draw a barrier by dragging. */
+.barrier-hint {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.35;
+  color: var(--muted);
+}
+
+.barrier-hint[hidden] {
+  display: none;
+}

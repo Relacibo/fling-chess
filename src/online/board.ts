@@ -810,6 +810,10 @@ export class Board {
     let cursor = 'default';
     if (this.selection && this.selection.pointerId !== null) {
       cursor = 'grabbing';
+    } else if (this.barrierDrag) {
+      cursor = 'crosshair';
+    } else if (this.hooks.canDrawBarrier?.()) {
+      cursor = 'crosshair';
     } else if (square !== null) {
       const piece = this.game.squares[square];
       if (piece && this.hooks.canMove(piece.color) && this.movesFrom(square).length > 0) {
