@@ -1,0 +1,302 @@
+import '../style.css';
+import { type Color } from '../chess/engine';
+import { config } from '../config';
+import { Board, type BoardLast } from './board';
+import {
+  Connection,
+  createGame,
+  type ServerSeat,
+  type ServerState,
+} from './net';
+
+const COLOR_NAME: Record<Color, string> = { w: 'Weiß', b: 'Schwarz' };
+
+const params = new URLSearchParams(window.location.search);
+let gameId = params.get('g');
+
+const gameEl = document.getElementById('game') as HTMLDivElement;
+const lobbyEl = document.getElementById('lobby') as HTMLElement;
+const boardEl = document.getElementById('board') as HTMLDivElement;
+const turnEl = document.getElementById('turn') as HTMLSpanElement;
+const statusEl = document.getElementById('statusText') as HTMLSpanElement;
+const statusWrap = document.querySelector<HTMLDivElement>('.status')!;
+const seatEl = document.getElementById('seatText') as HTMLSpanElement;
+const errorEl = document.getElementById('errorText') as HTMLSpanElement;
+const shareEl = document.getElementById('share') as HTMLButtonElement;
+const clockEls = {
+  w: document.getElementById('clockW') as HTMLDivElement,
+  b: document.getElementById('clockB') as HTMLDivElement,
+};
+const newGameEl = document.getElementById('newGame') as HTMLButtonElement;
+const linkRow = document.getElementById('linkRow') as HTMLDivElement;
+const linkEl = document.getElementById('link') as HTMLInputElement;
+const copyEl = document.getElementById('copy') as HTMLButtonElement;
+const openEl = document.getElementById('open') as HTMLButtonElement;
+const lobbyHint = document.getElementById('lobbyHint') as HTMLParagraphElement;
+
+let seat: ServerSeat = 'spec';
+let state: ServerState | null = null;
+let receivedAt = performance.now();
+/** `last.ts` of the throw that has already been animated. */
+let shownTs = 0;
+/** Own throw is being animated locally; do not animate the echo. */
+let ownThrow = false;
+let pending: ServerState | null = null;
+let clockTimer = 0;
+let errorTimer = 0;
+
+/* ------------------------------------------------------------------ *
+ * lobby
+ * ------------------------------------------------------------------ */
+
+function gameLink(id: string): string {
+  return `${location.origin}${location.pathname}?g=${id}`;
+}
+
+async function startNewGame(): Promise<void> {
+  newGameEl.disabled = true;
+  lobbyHint.textContent = 'Spiel wird erstellt …';
+  try {
+    const id = await createGame();
+    const link = gameLink(id);
+    linkEl.value = link;
+    linkRow.hidden = false;
+    // join the game right away: the creator takes the first seat (white) and
+    // shares the link from the board header
+    window.history.replaceState(null, '', link);
+    gameId = id;
+    boot();
+  } catch (error) {
+    lobbyHint.textContent = error instanceof Error ? error.message : 'Unbekannter Fehler';
+  } finally {
+    newGameEl.disabled = false;
+  }
+}
+
+newGameEl.addEventListener('click', () => {
+  void startNewGame();
+});
+
+copyEl.addEventListener('click', () => {
+  void copyLink(linkEl.value);
+});
+
+openEl.addEventListener('click', () => {
+  if (linkEl.value) window.open(linkEl.value, '_blank', 'noopener');
+});
+
+shareEl.addEventListener('click', () => {
+  if (gameId) void copyLink(gameLink(gameId));
+});
+
+async function copyLink(text: string): Promise<void> {
+  if (!text) return;
+  try {
+    await navigator.clipboard.writeText(text);
+    showError('Link kopiert');
+  } catch {
+    linkEl.value = text;
+    linkEl.select();
+    showError('Link markiert – bitte mit Strg+C kopieren');
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * board
+ * ------------------------------------------------------------------ */
+
+const board = new Board(boardEl, {
+  onThrow: (from: number, vx: number, vy: number) => {
+    if (!connection) return;
+    ownThrow = true;
+    board.playLocalThrow(from, vx, vy, flushPending);
+    if (!connection.throwPiece(from, vx, vy)) {
+      showError('Keine Verbindung zum Server');
+      ownThrow = false;
+    }
+  },
+  onDrop: (from: number, to: number) => {
+    if (!connection) return;
+    if (!connection.drop(from, to)) showError('Keine Verbindung zum Server');
+  },
+  canMove: (color: Color) => {
+    if (!state || state.status !== 'playing') return false;
+    return seat === color && state.turn === color;
+  },
+}, { showHints: config.showMoveHints });
+
+let connection: Connection | null = null;
+
+/* ------------------------------------------------------------------ *
+ * server state
+ * ------------------------------------------------------------------ */
+
+function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState): void {
+  seat = nextSeat;
+  seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
+  if (nextState.last) shownTs = nextState.last.ts;
+  state = nextState;
+  receivedAt = performance.now();
+  board.setPosition(nextState.fen, nextState.last);
+  paintHud();
+  startClock();
+}
+
+function onState(next: ServerState): void {
+  if (board.busy) {
+    pending = next;
+    return;
+  }
+  applyState(next);
+}
+
+function flushPending(): void {
+  const next = pending;
+  pending = null;
+  if (next) applyState(next);
+}
+
+function applyState(next: ServerState): void {
+  const last = next.last;
+  // the echo of your own throw was already animated locally
+  const animate = last !== null && last.thrown && last.ts !== shownTs && !ownThrow;
+
+  if (last !== null) shownTs = last.ts;
+  ownThrow = false;
+
+  state = next;
+  receivedAt = performance.now();
+
+  if (!animate) {
+    board.setPosition(next.fen, last);
+    paintHud();
+    return;
+  }
+
+  const boardLast: BoardLast = {
+    from: last.from,
+    to: last.to,
+    vx: last.vx,
+    vy: last.vy,
+    thrown: last.thrown,
+  };
+  board.playRemoteThrow(next.fen, boardLast, () => {
+    paintHud();
+    flushPending();
+  });
+  paintHud();
+}
+
+function paintHud(): void {
+  if (!state) return;
+  turnEl.dataset.color = state.turn;
+  const check = state.status === 'playing' && board.game.inCheck();
+  statusWrap.classList.toggle('is-check', check);
+
+  if (state.status === 'waiting') {
+    statusEl.textContent = seat === 'spec' ? 'Warte auf Spieler …' : 'Warte auf Gegner …';
+  } else if (state.status === 'over') {
+    statusEl.textContent = resultText(state.result);
+  } else if (check) {
+    statusEl.textContent = `Schach – ${COLOR_NAME[state.turn]} am Zug`;
+  } else {
+    statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
+  }
+
+  if (seat !== 'spec') {
+    seatEl.textContent =
+      state.status === 'waiting'
+        ? `Du spielst ${COLOR_NAME[seat]} – warte auf Gegner`
+        : `Du spielst ${COLOR_NAME[seat]}`;
+  }
+  paintClocks();
+}
+
+function resultText(result: string | null): string {
+  switch (result) {
+    case '1-0':
+      return 'Weiß gewinnt';
+    case '0-1':
+      return 'Schwarz gewinnt';
+    case '1/2-1/2':
+      return 'Remis';
+    default:
+      return 'Partie beendet';
+  }
+}
+
+/* ------------------------------------------------------------------ *
+ * clocks (counted locally between messages)
+ * ------------------------------------------------------------------ */
+
+function formatClock(ms: number): string {
+  const clamped = Math.max(0, ms);
+  const total = Math.ceil(clamped / 1000);
+  const minutes = Math.floor(total / 60);
+  const seconds = total % 60;
+  return `${minutes}:${String(seconds).padStart(2, '0')}`;
+}
+
+function paintClocks(): void {
+  if (!state) return;
+  const elapsed = state.status === 'playing' ? performance.now() - receivedAt : 0;
+  const values: Record<'w' | 'b', number> = { w: state.clock.w, b: state.clock.b };
+  if (state.status === 'playing') {
+    values[state.turn] = values[state.turn] - elapsed;
+  }
+  for (const color of ['w', 'b'] as const) {
+    const timeEl = clockEls[color].querySelector<HTMLSpanElement>('.clock-time')!;
+    timeEl.textContent = formatClock(values[color]);
+    const active = state.status === 'playing' && state.turn === color;
+    clockEls[color].classList.toggle('is-active', active);
+    clockEls[color].classList.toggle('is-low', values[color] <= 10_000);
+  }
+}
+
+function startClock(): void {
+  if (clockTimer === 0) {
+    clockTimer = window.setInterval(paintClocks, 200);
+  }
+}
+
+function showError(message: string): void {
+  errorEl.textContent = message;
+  window.clearTimeout(errorTimer);
+  errorTimer = window.setTimeout(() => {
+    errorEl.textContent = '';
+  }, 2500);
+}
+
+/* ------------------------------------------------------------------ *
+ * boot
+ * ------------------------------------------------------------------ */
+
+function boot(): void {
+  if (!gameId) {
+    lobbyEl.hidden = false;
+    gameEl.hidden = true;
+    return;
+  }
+  gameEl.hidden = false;
+  lobbyEl.hidden = true;
+  document.title = `Arrow Chess – ${gameId}`;
+
+  connection = new Connection(gameId, {
+    onWelcome,
+    onState,
+    onError: (message) => {
+      showError(message);
+      ownThrow = false;
+    },
+    onClose: () => {
+      ownThrow = false;
+      showError('Verbindung getrennt – versuche erneut …');
+    },
+    onOpen: () => {
+      errorEl.textContent = '';
+    },
+  });
+  connection.connect();
+}
+
+boot();

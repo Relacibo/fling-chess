@@ -1,0 +1,345 @@
+# Arrow Chess
+
+Prototyp fürs „schnellere Ziehen“: Die gezogene Figur klebt **nicht** am Cursor.
+Sie wird zum Ghost, und das Zielfeld wird hervorgehoben — kein Pfeil, keine
+Zug-Hinweise, keine Weg-Animation. Dazu ein Physik-Modus, in dem man Figuren
+wie einen Bowling-Ball über das Brett schleudert.
+
+```bash
+npm install
+npm run dev      # http://localhost:5173
+npm run build    # typecheck + production build
+npm run perft    # Move-Generator gegen bekannte Perft-Werte prüfen
+npm run flights  # Wurf-Physik gegen fixtures/flights.json prüfen
+```
+
+Zu zweit über das Netz: siehe [Multiplayer](#multiplayer).
+
+## Bedienung
+
+- **Ziehen**: Figur anfassen (Hand-Cursor), Zielfeld anvisieren, loslassen. Das
+  Feld unter dem Cursor wird blau markiert, sobald der Zug legal ist; alles
+  andere bleibt unmarkiert.
+- **Klicken**: Figur anklicken, dann Zielfeld anklicken.
+- **Abbrechen**: Rechtsklick, `Esc` oder einfach irgendwo loslassen, wo der Zug
+  nicht hingeht (auch außerhalb des Bretts) — die Figur muss nie zurückgelegt
+  werden, es gibt kein Zurückschnappen.
+- **Neu** startet neu.
+
+## Zwei Modi (oben in der Leiste)
+
+**Präzise** – das Zielfeld wird nur markiert, sonst passiert nichts.
+
+**Schleudern** – die Figur **bleibt stehen**, du wischst über das Brett und sie
+wird mit der Wischgeschwindigkeit geworfen:
+
+- Während des Wischens zeigt eine gestrichelte Linie vom Startfeld den Flugweg
+  und einen Ring dort, wo die Figur liegen bleiben würde. Langsam wischen zeigt
+  stattdessen das normale Zielfeld-Highlight (präziser Drop).
+- Die Wurfgeschwindigkeit ist die Mausgeschwindigkeit der letzten ~110 ms
+  (Felder/s); daraus folgt die Rutschstrecke über die Reibung. Slider
+  **Reibung**: links = Glatteis (fliegt weit), rechts = Beton (bleibt kurz).
+- Wo die Figur **zur Ruhe kommt**, wird entschieden: liegt sie innerhalb von
+  0,8 Feldern um ein legales Zielfeld, wird sie magnetisch dorthin gezogen —
+  zielen muss man also nur grob.
+- **Geschlagen wird beim Zusammenstoß**: fliegt sie in eine Figur, die dieser
+  Zug schlagen darf, wird die Figur geschlagen und der Flug endet dort. Eine
+  Figur, die der Zug *nicht* schlagen darf, wirkt wie eine Wand (kein Zug).
+  Eigene Figuren werden überflogen.
+- Schachregeln gelten weiterhin: nur legale Züge werden ausgeführt (kein
+  Selbatschach, keine blockierten Linien, Rochade, en passant, Umwandlung).
+- Zu schwach gewischt (unter 4 Feldern/s) heißt: kein Wurf, sondern ein Drop
+  auf das Feld unter dem Cursor. Zu weit gewischt heißt: kein legales Feld in
+  Reichweite, die Figur rutscht zurück.
+
+Modus und Reibung werden in `localStorage` gemerkt (`arrowchess:target`,
+`arrowchess:friction`).
+
+### Haltezeit (Checkbox „Halten max“)
+
+Im Schleuder-Modus kannst du dir eine **maximale Haltezeit** setzen
+(Slider in 0,05-s-Schritten, **0,05–1,50 s**, Default 0,60 s). Der Rand des
+Startfelds läuft dabei als Countdown ab; ist er leer, wird die Figur
+**automatisch losgelassen** — mit genau der Geschwindigkeit, die die Maus in
+diesem Moment hatte. Wer zu lange überlegt, wirft also unkontrolliert.
+
+0,05 s ist bewusst die Untergrenze: das ist ein Wimpernschlag, in dem man
+praktisch nicht mehr ziehen kann — die Figur geht dann einfach dort hin, wo
+der Cursor gerade steht (meistens gar nicht).
+
+Die Einstellung wird ebenfalls gespeichert (`arrowchess:hold`,
+`arrowchess:holdms`).
+
+## Config
+
+Alles Weitere steht in `src/config.ts` und lässt sich per URL überschreiben
+(ohne Build):
+
+| Schalter | Default | Bedeutung |
+| --- | --- | --- |
+| `target` | `highlight` | `highlight` = Zielfeld markieren, `fling` = schleudern, `arrow` = Pfeil vom Start- zum Zielfeld, `piece` = Figur folgt dem Cursor |
+| `friction` | `0.5` | Reibung im Schleuder-Modus, `0` = Eis (fliegt weit), `1` = Beton (kurz) |
+| `hold` | `0` | `1` = maximale Haltezeit aktiv |
+| `holdms` | `600` | Haltezeit in ms (100–1500) |
+| `anim` | `0` | `1` = Figur gleitet ins Feld, geschlagene Figur blendet aus |
+| `hints` | `0` | `1` = Punkte/Ringe auf allen legalen Zielfeldern beim Aufnehmen |
+
+Beispiele:
+
+```
+?target=fling&friction=0.2
+?target=fling&hold=1&holdms=350
+?target=arrow&hints=1&anim=1   # der alte Stand: Pfeil + Hinweise + Animation
+?fen=r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1
+```
+
+## Zugzeit-Sandbox (`/sandbox/`)
+
+Zum Ausprobieren, **nur im Browser** (kein Server, kein Login): Je länger der
+eigene Zug dauert, desto stärker wird der Wurf multipliziert und desto kürzer
+wird der Wischweg. Ist die Zugzeit abgelaufen, ist der Zug verloren.
+
+```bash
+npm run dev      # http://localhost:5173/sandbox/
+npm run build    # danach liegt /sandbox/ in dist/sandbox/
+```
+
+Im Sandkasten wird **nur geworfen**: Klick-Züge und langsame Drops bewegen
+nichts, stattdessen steht kurz „Nur werfen". Die Uhr startet, wenn du am Zug
+bist. Der Faktor wächst mit der Zugzeit:
+
+```
+u      = min(1, Zugzeit / chargeMs)
+Kurve  = (e^(k·u) − 1) / (e^k − 1)      k = 0 → linear, größer = später steil
+Faktor = min + (max − min) · Kurve
+Wurf   = gemessener Wisch · Faktor, gekappt auf die aktuelle Zugweite
+```
+
+- Unter dem Brett stehen Faktor, Wischweg und Zugzeit; der Balken läuft bis zum
+  Zugende, der Strich darin markiert, wann der Max-Faktor erreicht ist. Während
+  des Wischens zeigt der Wischweg die verbrauchte Strecke (`0,80 / 1,50 F`).
+- **Max. Wischweg** (0,3–3,0 Felder): Nach dieser Wischstrecke wird die Figur
+  **automatisch losgelassen** — wie ein Bowlingball, der aus der Hand rutscht.
+  Danach fliegt sie frei weiter; nur Reibung, Wände und Kollisionen bremsen.
+  Der Flug ist ausdrücklich **nicht** auf den Wischweg begrenzt: ein kurzer
+  Wisch kann die Figur trotzdem weit tragen. Das ist die Kontrolle, die man
+  abgibt.
+- **Wischweg schrumpft** (Checkbox): Der erlaubte Wisch sinkt linear über die
+  Zugzeit bis auf **0,25 Felder** — am Ende rutscht die Figur schon nach einem
+  winzigen Zucken los.
+- **Zug kann ablaufen** (Checkbox): Ist sie aus, gibt es kein automatisches
+  Zugende — der Faktor bleibt einfach am Maximum und du kannst weiterwerfen.
+  Der Slider **Zug vorbei nach** (0,1–20 s) steuert dann nur noch, wie schnell
+  die Weite schrumpft und wie der Balken skaliert.
+- **Faktor wächst mit der Zugzeit** (Checkbox): Aus heißt, ab der ersten
+  Millisekunde gilt der Max-Faktor — die Rampe und der Start-Faktor sind dann
+  außer Kraft. Turbo ganz aus (Checkbox darüber) heißt Faktor 1.
+- Slider: `chargeMs` (Zugzeit bis Max-Faktor, 0,05–10 s in 10-ms-Schritten),
+  Start-Faktor (Default 0,70), Max-Faktor (Default 12), Kurve (0–8), Reibung.
+  Dazu ein Graph Faktor über Zugzeit.
+- **Fehlwurf: Gegner ist dran** (Checkbox): Ein Wurf, der kein legales Feld
+  trifft, gibt den Zug schon vorher ab: Figur zurück, Stellung bleibt, `turn`
+  wechselt (en passant verfällt). Ohne Häkchen darfst du bis zum Zugende
+  weiterwerfen.
+- Alles wird in `arrowchess:sandbox` gespeichert. URL:
+  `?chargems=1200&deadms=4000&expire=1&gesture=1.5&shrink=1&scale=0&min=0.7&max=8&curve=3&misspass=1&fen=<FEN>`.
+
+**Gute Startwerte (statisch, kurzer Wisch):** Reibung `0,15`, Max-Faktor `1,6`,
+Wischweg `0,7`, zeitliche Skalierung **aus** („Standard"). Die Physik sagt:
+`d = (v · Faktor)² / (2 · (18 + 64·Reibung))`. Bei 4–16 Feldern/s ist der
+Bereich 16× so groß wie der kürzeste Wurf — deshalb passen 1 Feld und die
+volle Diagonale gleichzeitig hinein. Damit landet ein sanfter Wurf auf b2
+(1 Feld diagonal), ein mittlerer auf c3/d4, ein harter auf h8 (a1–h8). Die
+Zeile **Wurfweite** unter der Reibung zeigt den Bereich live an. Mit
+Skalierung an und Start 1,2 → Max 1,6 kommt die große Diagonale erst nach dem
+Warten dazu.
+
+Der Sandkasten benutzt dieselbe `Board`-Klasse wie die Online-Seite und dieselbe
+Physik (`src/fling.ts`), entscheidet aber lokal. Für echtes Multiplayer müsste
+die Zugzeit serverseitig laufen und der Server den Faktor und die Weite genauso
+rechnen — deshalb ist der Turbo dort noch nicht drin.
+
+## Wie es gebaut ist
+
+- `src/main.ts` – Board, Pointer-Handling, Feld-Highlight, optionales SVG-Overlay
+  für Pfeil, Flugbahn und Zug-Hinweise. Das Overlay hat `viewBox="0 0 8 8"`,
+  also **1 Einheit = 1 Feld**. `pointermove` wird per `requestAnimationFrame`
+  gedrosselt, die Wurfgeschwindigkeit kommt dagegen aus den rohen Pointer-Events
+  (feiner aufgelöst). Die Brett-Maße werden pro Geste einmal gecacht
+  (`getBoundingClientRect` pro Event würde Layout erzwingen), Positionen laufen
+  über `transform`.
+- `src/fling.ts` – die Wurf-Physik als reine Funktion/Klasse ohne DOM, von
+  Einzelspieler **und** Mehrspieler benutzt: 4-ms-Substeps, Coulomb-Reibung
+  (`18 + 64 * Reibung` Felder/s²), Wände, Kollisionen, Ruhepunkt mit 0,8 Feldern
+  Fangradius. Genau dieselben Regeln stehen in `server/src/fling.rs`.
+- `src/online/board.ts` – die Brett-Klasse der Online-Seite; `src/sandbox/main.ts`
+  benutzt sie mit zusätzlichen Optionen (`friction`, `factor`, `maxGesture`) für
+  den Zugzeit-Turbo und entscheidet die Züge lokal.
+- `src/chess/engine.ts` – kleiner vollständiger Regelteil (Rochade, en passant,
+  Umwandlung, Schach/Matt/Patt), verifiziert per Perft (Startstellung, Kiwipete,
+  Bauernendspiel, Umwandlungsstellung).
+- `scripts/perft.ts` – der Perft-Check.
+- `fixtures/flights.json` – 21 Wurf-Fälle (1- und 2-Feld-Würfe, Überschießen,
+  Kollisionsschlag, Blockade, überflogene eigene Figuren, Wand, Reibungs-
+  Extreme). `npm run flights` prüft sie in TypeScript, `cargo test` in Rust;
+  `npm run flights:gen` schreibt die Datei aus `src/fling.ts` neu.
+
+Brettgröße: `min(88vmin, 100dvh - 8.5rem, 660px)` — passt immer in den Viewport.
+
+## Bewusst weggelassen
+
+- Umwandlung wird automatisch zur Dame (kein Auswahl-Dialog).
+- Im Einzelspieler: keine Uhr, keine Notationsliste, kein Sound, keine Engine.
+
+## Multiplayer
+
+Zwei Personen spielen über einen Link, **die Wurf-Physik rechnet der Server**:
+der Client schickt nur den Impuls, das Landefeld wird aus `vx, vy` neu berechnet.
+Ein Client kann also kein Zielfeld fälschen.
+
+### Starten
+
+**Entwicklung** (zwei Terminals):
+
+```bash
+# Terminal 1 – Rust-Server (Port 8080, standardmäßig)
+cd server && cargo run
+
+# Terminal 2 – Vite mit Proxy für /api und /ws
+npm run dev            # http://localhost:5173/online.html
+```
+
+**Produktion**:
+
+```bash
+npm run build          # schreibt dist/ (index.html + online.html)
+cd server && cargo run --release
+# → http://localhost:8080/  (Einzelspieler) und /online.html (zu zweit)
+```
+
+Der Server liefert `dist/` selbst aus, sobald der Ordner existiert (gesucht wird
+`./dist` und `../dist`, damit `cd server && cargo run` genauso funktioniert).
+`PORT` überschreibt den Port (Default 8080). Der Vite-Proxy zeigt auf
+`http://127.0.0.1:8080`; mit `ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev`
+lässt er sich umbiegen.
+
+Ist Port 8080 schon belegt (auf diesem Rechner läuft dort z. B. ein
+`npx serve`), einfach einen anderen nehmen — Server und Proxy müssen zusammen
+passen:
+
+```bash
+PORT=8098 cargo run --release            # im server/-Ordner
+ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
+```
+
+### Spielen
+
+`/online.html` ohne Parameter zeigt die Lobby: **Neues Spiel** legt eine Partie
+an (`POST /api/games`) und **setzt dich direkt auf den ersten Platz (Weiß)** —
+im Kopf des Bretts steht dann „Link kopieren“. Wer den Link zuerst öffnet,
+spielt **Schwarz**, jedes weitere Fenster schaut nur zu. Beide Seiten haben
+**1:00 Minute** Bedenkzeit ohne Inkrement; die Uhr läuft serverseitig, angezeigt
+wird sie lokal mitgezählt. Solange der zweite Spieler fehlt, steht „Warte auf
+Gegner“.
+
+Gezogen wird wie im Einzelspieler: schnelle Wischbewegung = Wurf (mit
+Flugbahn-Vorschau), langsames Ziehen = präziser Drop auf das Feld unter dem
+Cursor. Die Zug-Hinweise (`?hints=1`) gelten auch hier. Der eigene Wurf wird
+sofort lokal animiert, die Bestätigung des Servers
+holt den Stand danach per FEN nach; der gegnerische Wurf wird aus
+`last.from/vx/vy` nachgespielt. Die Reibung ist im Mehrspieler **fest 0,5**,
+damit beide Seiten und der Server dieselbe Bahn rechnen.
+
+### Protokoll
+
+Websocket-Textframes, JSON:
+
+```
+Client → Server   {"type":"throw","from":<0..63>,"vx":<f>,"vy":<f>}
+                  {"type":"drop","from":<0..63>,"to":<0..63>}
+                  {"type":"ping"}
+Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
+                  {"type":"state", <state>}
+                  {"type":"error","message":"..."}
+                  {"type":"pong"}
+```
+
+`state` ist
+
+```json
+{
+  "fen": "rnbqkbnr/... w KQkq - 0 1",
+  "turn": "w",
+  "status": "waiting|playing|over",
+  "result": null,
+  "clock": { "w": 60000, "b": 60000 },
+  "last": { "from": 52, "to": 36, "vx": 0, "vy": -14.14, "thrown": true, "ts": 1765... }
+}
+```
+
+`result` ist `"1-0"`, `"0-1"` oder `"1/2-1/2"` (Matt, Patt oder Zeitablauf),
+sonst `null`. `last.to` ist `null`, wenn der Wurf danebenging oder blockiert
+wurde; `last` ist `null` vor dem ersten Zug. Falscher Sitz, falscher Zug oder
+Unsinn im JSON kommen als `{"type":"error"}` zurück.
+
+HTTP: `POST /api/games` → `{"id":"..."}`, `GET /api/games/:id` →
+`{"id":"...","state":{...}}` (404 wenn unbekannt).
+
+### Tests
+
+```bash
+npm run flights                       # Wurf-Fixtures in TypeScript
+cargo test --manifest-path server/Cargo.toml   # Perft, Fixtures, Spiel-Logik
+npm run build                         # Typecheck + Build beider Seiten
+node scripts/ws-smoke.mjs             # Ende-zu-Ende über zwei Sockets
+```
+
+`scripts/ws-smoke.mjs` startet sich den Server selbst auf Port 8099, legt eine
+Partie an, verbindet Weiß, Schwarz und einen Zuschauer, wirft e2–e4, prüft dass
+beide Sockets denselben Zug sehen, dass ein zweiter Wurf von Weiß abgelehnt wird
+und dass ein Drop von Schwarz ankommt.
+
+### Grenzen
+
+- Alles liegt im Speicher (`HashMap`), kein DB, kein Login, keine
+  Authentifizierung: wer den Link hat, kann mitspielen. Ein Neustart des Servers
+  löscht alle Partien — ein alter Link öffnet dann eine neue, leere Partie mit
+  derselben ID (jede unbekannte ID wird beim Verbinden angelegt).
+- Kein Reconnect im Sinne von Sitzungs-Identität: ein freier Platz wird beim
+  nächsten Verbinden neu vergeben (wer zuerst kommt, wird Weiß, wenn beide
+  Plätze frei sind). Die Seite versucht nach einem Verbindungsabbruch
+  automatisch neu zu verbinden.
+- Keine Rematch-Funktion, keine Zugliste, kein Chat, keine Haltezeit-Grenze
+  (die ist im Einzelspieler optional, im Netz nicht eingebaut).
+- Das Brett ist für beide immer aus Weiß-Sicht (keine gespiegelte Ansicht).
+- Bei Zeitablauf entscheidet der Server (Tick alle 200 ms); die Anzeige kann
+  dadurch um Sekundenbruchteile danebenliegen.
+
+## Deployment
+
+- **Frontend (GitHub Pages):** <https://relacibo.github.io/fling-chess/> —
+  gebaut von `.github/workflows/pages.yml` bei jedem Push auf `main`. Der Build
+  läuft mit `BASE_URL=/fling-chess/`; die API-Basis kommt aus den Repo-Variablen
+  `VITE_API_BASE` und `VITE_WS_BASE`.
+- **Game-Server:** <https://fling-chess.rcbnet.work> (WebSocket unter `/ws/:id`,
+  REST unter `/api/…`). Das Image
+  `ghcr.io/relacibo/fling-chess-server:latest` wird von
+  `.github/workflows/server.yml` gebaut und auf `ovilava` als Compose-Service
+  `fling-chess` hinter Traefik gestartet. `ALLOWED_ORIGINS` steht dort auf
+  `https://relacibo.github.io`, damit die Pages-Seite `POST /api/games` darf.
+- **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
+  `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`), und der
+  Release-Server liefert `dist/` selbst aus.
+
+Pages-Build von Hand:
+
+```bash
+BASE_URL=/fling-chess/ \
+VITE_API_BASE=https://fling-chess.rcbnet.work \
+VITE_WS_BASE=wss://fling-chess.rcbnet.work \
+npm run build
+```
+
+Der Server kennt zwei Umgebungsvariablen: `PORT` (Standard 8080) und
+`ALLOWED_ORIGINS` (kommagetrennt; leer = jede Origin). `GET /api/health`
+liefert `{"ok":true,"games":<n>}` für Monitoring und Healthchecks.

@@ -1,0 +1,237 @@
+/**
+ * Shared throw physics ("fling") — pure TypeScript, no DOM.
+ *
+ * The single-player board in `main.ts`, the fixture checker in
+ * `scripts/flights-check.ts`, the online client (`src/online/*`) and the Rust
+ * server (`server/src/fling.rs`) all use exactly these rules:
+ *
+ * - 1 unit = one field, square center of `sq` = `(file + 0.5, rank + 0.5)`.
+ * - the impulse is a velocity in squares per second, capped at 16.
+ * - below 4 sq/s a release is not a throw but a precise drop.
+ * - Coulomb friction: decel = 18 + 64 * friction (squares/s^2).
+ * - substeps of at most 4 ms, a frame is clamped to 50 ms; per substep:
+ *   decelerate, advance, walls, collision.
+ * - walls: center clamped to [0.5, 7.5] per axis, the velocity component into
+ *   the wall is zeroed (no bounce).
+ * - collision if the center enters a square (other than the start square) that
+ *   holds an enemy piece: a legal target => capture and stop, otherwise the
+ *   throw is blocked. Own pieces are flown over.
+ * - rest (speed < 0.4 sq/s or after 1400 ms): the nearest legal target within
+ *   0.8 units wins, otherwise the throw misses.
+ *
+ * Floating point: all operations are plain +, -, *, / and Math.sqrt, which are
+ * correctly rounded and therefore bit-identical to the Rust port.
+ */
+
+import { fileOf, rankOf, type Color } from './chess/engine';
+
+/** Impulse cap in squares per second. */
+export const FLING_MAX_SPEED = 16;
+/** Below this speed a release counts as a precise drop instead of a throw. */
+export const FLING_MIN_KICK = 4;
+/** Below this speed the piece is considered at rest. */
+export const FLING_STOP_SPEED = 0.4;
+/** Hard stop for a throw, in milliseconds. */
+export const FLING_MAX_DURATION = 1400;
+/** How sloppy a landing may be, in squares. */
+export const FLING_CATCH_RADIUS = 0.8;
+/** Integration substep in seconds. */
+export const FLING_SUBSTEP = 0.004;
+/** Longest simulated frame in seconds. */
+export const FLING_MAX_FRAME = 0.05;
+/** Coulomb friction: decel = base + gain * friction. */
+export const FLING_DECEL_BASE = 18;
+export const FLING_FRICTION_GAIN = 64;
+/** Wall limits of the piece center, per axis. */
+export const FLING_MIN_CENTER = 0.5;
+export const FLING_MAX_CENTER = 7.5;
+
+export type FlightOutcome =
+  | { kind: 'move'; to: number }
+  | { kind: 'blocked' }
+  | { kind: 'miss' };
+
+export interface FlightOptions {
+  /** Start square; the piece flies over it (it is its own square). */
+  from: number;
+  /** Impulse in squares per second. */
+  vx: number;
+  vy: number;
+  /** 0 = ice, 1 = concrete. */
+  friction: number;
+  /** Legal destination squares (values of `engine.legalMoves()`, sorted or not). */
+  targets: readonly number[];
+  /** Piece color per square, `null` when the square is empty. */
+  occupants: readonly (Color | null)[];
+  /** Color of the thrown piece. */
+  moverColor: Color;
+}
+
+export const speedOf = (vx: number, vy: number): number => Math.sqrt(vx * vx + vy * vy);
+
+/** Deceleration in squares per second squared. */
+export const decelerationOf = (friction: number): number =>
+  FLING_DECEL_BASE + FLING_FRICTION_GAIN * friction;
+
+/** Caps an impulse at FLING_MAX_SPEED and returns the resulting speed. */
+export function clampImpulse(
+  vx: number,
+  vy: number,
+): { vx: number; vy: number; speed: number } {
+  let speed = speedOf(vx, vy);
+  if (speed > FLING_MAX_SPEED) {
+    vx = (vx / speed) * FLING_MAX_SPEED;
+    vy = (vy / speed) * FLING_MAX_SPEED;
+    speed = FLING_MAX_SPEED;
+  }
+  return { vx, vy, speed };
+}
+
+/** True when a release with this speed is a throw (otherwise it is a drop). */
+export const isThrow = (speed: number): boolean => speed >= FLING_MIN_KICK;
+
+/** Sliding distance of an ideal throw, as drawn in the trajectory preview. */
+export function trajectoryDistance(speed: number, friction: number): number {
+  return Math.min(FLING_MAX_CENTER, (speed * speed) / (2 * decelerationOf(friction)));
+}
+
+/** Square (0..63) containing a point in board units, `null` outside the board. */
+export function squareAtUnit(x: number, y: number): number | null {
+  const file = Math.floor(x);
+  const rank = Math.floor(y);
+  if (file < 0 || file > 7 || rank < 0 || rank > 7) return null;
+  return rank * 8 + file;
+}
+
+export const centerOf = (square: number): { x: number; y: number } => ({
+  x: fileOf(square) + 0.5,
+  y: rankOf(square) + 0.5,
+});
+
+/**
+ * Nearest legal target whose center is within FLING_CATCH_RADIUS.
+ * Exact ties go to the smaller square index so both ports agree.
+ */
+export function restTarget(x: number, y: number, targets: readonly number[]): number | null {
+  let best: number | null = null;
+  let bestDistance = FLING_CATCH_RADIUS;
+  for (const to of targets) {
+    const center = centerOf(to);
+    const distance = Math.sqrt((center.x - x) * (center.x - x) + (center.y - y) * (center.y - y));
+    if (distance > FLING_CATCH_RADIUS) continue;
+    if (best === null || distance < bestDistance || (distance === bestDistance && to < best)) {
+      best = to;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
+/**
+ * One throw. `step(seconds)` advances the simulation (the browser calls it once
+ * per animation frame with the real frame time); the fixture generator runs it
+ * with a fixed 1/60 s timestep until the outcome is known.
+ */
+export class Flight {
+  readonly from: number;
+  readonly friction: number;
+  readonly targets: readonly number[];
+  readonly occupants: readonly (Color | null)[];
+  readonly moverColor: Color;
+
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  /** Simulated time in milliseconds. */
+  elapsed = 0;
+  outcome: FlightOutcome | null = null;
+
+  constructor(options: FlightOptions) {
+    this.from = options.from;
+    this.friction = options.friction;
+    this.targets = options.targets;
+    this.occupants = options.occupants;
+    this.moverColor = options.moverColor;
+    const center = centerOf(options.from);
+    this.x = center.x;
+    this.y = center.y;
+    this.vx = options.vx;
+    this.vy = options.vy;
+  }
+
+  get speed(): number {
+    return speedOf(this.vx, this.vy);
+  }
+
+  /** Advances by `dt` seconds. Returns the outcome as soon as the throw ended. */
+  step(dt: number): FlightOutcome | null {
+    if (this.outcome) return this.outcome;
+
+    const frame = Math.min(FLING_MAX_FRAME, Math.max(0, dt));
+    this.elapsed += frame * 1000;
+    const deceleration = decelerationOf(this.friction);
+
+    let remaining = frame;
+    while (remaining > 0) {
+      const substep = Math.min(FLING_SUBSTEP, remaining);
+      remaining -= substep;
+      this.integrate(substep, deceleration);
+      if (this.outcome) return this.outcome;
+    }
+
+    if (this.speed < FLING_STOP_SPEED || this.elapsed > FLING_MAX_DURATION) {
+      const to = restTarget(this.x, this.y, this.targets);
+      this.outcome = to === null ? { kind: 'miss' } : { kind: 'move', to };
+    }
+    return this.outcome;
+  }
+
+  private integrate(substep: number, deceleration: number): void {
+    const speed = this.speed;
+    if (speed > 0) {
+      const next = Math.max(0, speed - deceleration * substep);
+      this.vx = (this.vx / speed) * next;
+      this.vy = (this.vy / speed) * next;
+    }
+
+    this.x += this.vx * substep;
+    this.y += this.vy * substep;
+
+    if (this.x < FLING_MIN_CENTER) {
+      this.x = FLING_MIN_CENTER;
+      this.vx = Math.max(0, this.vx);
+    } else if (this.x > FLING_MAX_CENTER) {
+      this.x = FLING_MAX_CENTER;
+      this.vx = Math.min(0, this.vx);
+    }
+    if (this.y < FLING_MIN_CENTER) {
+      this.y = FLING_MIN_CENTER;
+      this.vy = Math.max(0, this.vy);
+    } else if (this.y > FLING_MAX_CENTER) {
+      this.y = FLING_MAX_CENTER;
+      this.vy = Math.min(0, this.vy);
+    }
+
+    const square = squareAtUnit(this.x, this.y);
+    if (square === null || square === this.from) return;
+    const occupant = this.occupants[square];
+    if (occupant === null || occupant === undefined || occupant === this.moverColor) return;
+    this.outcome = this.targets.includes(square)
+      ? { kind: 'move', to: square }
+      : { kind: 'blocked' };
+  }
+}
+
+/** Frame time used by the headless simulation, in seconds. */
+export const SIMULATION_FRAME = 1 / 60;
+
+/** Runs a throw to its end with a fixed timestep (fixtures, server, tests). */
+export function simulate(options: FlightOptions): FlightOutcome {
+  const flight = new Flight(options);
+  for (let frame = 0; frame < 1000; frame++) {
+    const outcome = flight.step(SIMULATION_FRAME);
+    if (outcome) return outcome;
+  }
+  return { kind: 'miss' };
+}

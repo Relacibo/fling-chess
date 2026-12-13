@@ -1,0 +1,150 @@
+<!doctype html>
+<html lang="de" class="fling sandbox">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Arrow Chess – Zugzeit-Sandbox</title>
+  </head>
+  <body>
+    <main class="app sandbox-app">
+      <div class="frame">
+        <header class="bar">
+          <div class="status">
+            <span class="turn" id="turn"></span>
+            <span id="statusText">Weiß am Zug</span>
+          </div>
+          <div class="actions">
+            <a class="bar-link" href="/">Einzelspieler</a>
+            <a class="bar-link" href="/online.html">Zu zweit</a>
+            <button type="button" id="reset">Neu</button>
+          </div>
+        </header>
+
+        <div class="board" id="board"></div>
+
+        <div class="turnmeter" id="turnmeter" aria-live="off">
+          <div class="turnmeter-top">
+            <span class="turnmeter-factor">Faktor <b id="meterFactor">0,70×</b></span>
+            <span>Wischweg <b id="meterGesture">1,50 F</b></span>
+            <span>Zugzeit <b id="meterTime">0,00 / 5,00 s</b></span>
+          </div>
+          <div class="turnmeter-bar">
+            <div class="turnmeter-fill" id="meterFill"></div>
+            <div class="turnmeter-tick" id="meterTick" title="ab hier Max-Faktor"></div>
+          </div>
+        </div>
+      </div>
+
+      <aside class="panel">
+        <div class="panel-head">
+          <h1>Zugzeit-Sandbox</h1>
+          <button type="button" id="defaults">Standard</button>
+        </div>
+        <p class="panel-note">
+          Gezogen wird nur per Wurf – kurz wischen, Klick-Züge sind aus. Der
+          Turbo wächst mit der Zugzeit; läuft sie ab, ist der Zug vorbei. Alles
+          nur im Browser.
+        </p>
+
+        <h2>Turbo</h2>
+        <label class="check">
+          <input type="checkbox" id="turbo" />
+          <span>Turbo an</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="factorScales" />
+          <span>Faktor wächst mit der Zugzeit</span>
+        </label>
+        <label class="ctrl" id="minFactorRow">
+          <span>Start-Faktor (0 s)</span>
+          <output id="minFactorOut">0,70×</output>
+          <input type="range" id="minFactor" min="0.1" max="2" step="0.05" />
+        </label>
+        <label class="ctrl">
+          <span>Max-Faktor</span>
+          <output id="maxFactorOut">12,00×</output>
+          <input type="range" id="maxFactor" min="1" max="30" step="0.5" />
+        </label>
+        <label class="ctrl">
+          <span>Kurve (0 = linear)</span>
+          <output id="curveOut">3,0</output>
+          <input type="range" id="curve" min="0" max="8" step="0.1" />
+        </label>
+
+        <div class="curve-wrap" id="curveWrap">
+          <svg class="curve" viewBox="0 0 120 56" preserveAspectRatio="none" aria-hidden="true">
+            <line x1="4" y1="52" x2="116" y2="52" class="curve-axis" />
+            <line x1="4" y1="4" x2="4" y2="52" class="curve-axis" />
+            <polyline id="curveLine" class="curve-line" points="" />
+            <circle id="curveDot" class="curve-dot" cx="4" cy="52" r="2.2" />
+          </svg>
+          <div class="curve-legend">
+            <span id="curveMin">0,70×</span>
+            <span>Zugzeit →</span>
+            <span id="curveMax">12,00×</span>
+          </div>
+        </div>
+
+        <h2>Zugzeit</h2>
+        <label class="check">
+          <input type="checkbox" id="turnExpires" />
+          <span>Zug kann ablaufen</span>
+        </label>
+        <label class="ctrl">
+          <span>Faktor max nach</span>
+          <output id="chargeMsOut">2,50 s</output>
+          <input type="range" id="chargeMs" min="50" max="10000" step="10" />
+        </label>
+        <label class="ctrl">
+          <span>Zug vorbei nach</span>
+          <output id="deadMsOut">5,00 s</output>
+          <input type="range" id="deadMs" min="100" max="20000" step="10" />
+        </label>
+
+        <h2>Wischweg</h2>
+        <label class="ctrl">
+          <span>Max. Wischweg</span>
+          <output id="maxGestureOut">0,70 Felder</output>
+          <input type="range" id="maxGesture" min="0.3" max="3" step="0.05" />
+        </label>
+        <label class="check">
+          <input type="checkbox" id="shrinkReach" />
+          <span>Wischweg schrumpft (bis 0,25 Felder)</span>
+        </label>
+
+        <h2>Physik</h2>
+        <label class="ctrl">
+          <span>Reibung (0 = Eis)</span>
+          <output id="frictionOut">0,15</output>
+          <input type="range" id="friction" min="0" max="100" step="1" />
+        </label>
+        <p class="panel-hint">
+          Wurfweite bei 4–16 Feldern/s: <b id="rangeOut">0,74 – 9,9+</b> Felder
+        </p>
+
+        <h2>Regeln</h2>
+        <label class="check">
+          <input type="checkbox" id="missPass" />
+          <span>Fehlwurf: Gegner ist dran</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="preview" />
+          <span>Flugbahn-Vorschau</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="hints" />
+          <span>Zielfelder zeigen</span>
+        </label>
+
+        <p class="panel-foot">
+          URL: <code>chargems</code>, <code>deadms</code>, <code>expire</code>,
+          <code>gesture</code>, <code>shrink</code>, <code>scale</code>, <code>fen</code>
+          – alles ohne Build.
+        </p>
+      </aside>
+    </main>
+    <script type="module" src="/src/sandbox/main.ts"></script>
+  </body>
+</html>

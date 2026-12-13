@@ -1,0 +1,246 @@
+[
+  {
+    "name": "pawn one field up",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 52,
+    "vx": 0,
+    "vy": -10,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 44
+    }
+  },
+  {
+    "name": "pawn two fields up",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 52,
+    "vx": 0,
+    "vy": -14.14,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 36
+    }
+  },
+  {
+    "name": "bishop one field diagonal",
+    "fen": "7k/8/8/8/8/8/8/B6K w - - 0 1",
+    "from": 56,
+    "vx": 7.071,
+    "vy": -7.071,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 49
+    }
+  },
+  {
+    "name": "knight jump two fields",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 57,
+    "vx": 6.687,
+    "vy": -13.374,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 42
+    }
+  },
+  {
+    "name": "rook one field up",
+    "fen": "7k/8/8/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 0,
+    "vy": -11,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 48
+    }
+  },
+  {
+    "name": "knight thrown straight up misses",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 57,
+    "vx": 0,
+    "vy": -16,
+    "friction": 0.5,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "pawn thrown sideways misses",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 52,
+    "vx": 14,
+    "vy": 0,
+    "friction": 0.5,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "too weak a throw does not reach a field",
+    "fen": "7k/8/8/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 4,
+    "vy": 0,
+    "friction": 0.5,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "queen thrown left rests in the corner",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 59,
+    "vx": -16,
+    "vy": 0,
+    "friction": 0,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "rook captures the neighbour pawn",
+    "fen": "7k/8/8/8/8/8/8/Rp5K w - - 0 1",
+    "from": 56,
+    "vx": 10,
+    "vy": 0,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 57
+    }
+  },
+  {
+    "name": "rook captures two fields away",
+    "fen": "7k/8/8/8/8/p7/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 0,
+    "vy": -14,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 40
+    }
+  },
+  {
+    "name": "rook captures far away on ice",
+    "fen": "7k/8/p7/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 0,
+    "vy": -16,
+    "friction": 0,
+    "expect": {
+      "kind": "move",
+      "to": 16
+    }
+  },
+  {
+    "name": "pawn blocked by the enemy pawn wall",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 52,
+    "vx": 0,
+    "vy": -16,
+    "friction": 0.1,
+    "expect": {
+      "kind": "blocked"
+    }
+  },
+  {
+    "name": "knight stopped by a pawn it cannot take",
+    "fen": "4k3/8/8/8/3Np3/8/8/4K3 w - - 0 1",
+    "from": 35,
+    "vx": 13.37,
+    "vy": -6.686,
+    "friction": 0.5,
+    "expect": {
+      "kind": "blocked"
+    }
+  },
+  {
+    "name": "knight flies over the own pawn and lands",
+    "fen": "4k3/8/8/8/3NP3/8/8/4K3 w - - 0 1",
+    "from": 35,
+    "vx": 13.37,
+    "vy": -6.686,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 29
+    }
+  },
+  {
+    "name": "pawn flies over two own pawns and misses",
+    "fen": "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "from": 52,
+    "vx": 12,
+    "vy": 0,
+    "friction": 0.5,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "throw into the corner is clamped",
+    "fen": "7k/8/8/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": -8,
+    "vy": -8,
+    "friction": 0.5,
+    "expect": {
+      "kind": "move",
+      "to": 48
+    }
+  },
+  {
+    "name": "ice throw up the file hits the wall and lands",
+    "fen": "7k/8/8/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 0,
+    "vy": -16,
+    "friction": 0,
+    "expect": {
+      "kind": "move",
+      "to": 0
+    }
+  },
+  {
+    "name": "throw into the right wall misses",
+    "fen": "7k/8/8/8/8/8/8/B6K w - - 0 1",
+    "from": 56,
+    "vx": 16,
+    "vy": 0,
+    "friction": 0.5,
+    "expect": {
+      "kind": "miss"
+    }
+  },
+  {
+    "name": "concrete, one and a half fields",
+    "fen": "7k/8/8/8/8/8/8/R6K w - - 0 1",
+    "from": 56,
+    "vx": 0,
+    "vy": -16,
+    "friction": 1,
+    "expect": {
+      "kind": "move",
+      "to": 40
+    }
+  },
+  {
+    "name": "ice, long throw over the whole file",
+    "fen": "r6k/8/8/8/8/8/8/7K b - - 0 1",
+    "from": 0,
+    "vx": 0,
+    "vy": 16,
+    "friction": 0,
+    "expect": {
+      "kind": "move",
+      "to": 56
+    }
+  }
+]

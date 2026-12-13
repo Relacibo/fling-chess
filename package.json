@@ -1,0 +1,24 @@
+{
+  "name": "arrow-chess",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host",
+    "typecheck": "tsc --noEmit",
+    "perft": "esbuild scripts/perft.ts --bundle --platform=node --format=cjs --outfile=/tmp/arrow-chess-perft.cjs --log-level=warning && node /tmp/arrow-chess-perft.cjs",
+    "flights": "esbuild scripts/flights-check.ts --bundle --platform=node --format=cjs --outfile=/tmp/arrow-chess-flights.cjs --log-level=warning && node /tmp/arrow-chess-flights.cjs",
+    "flights:gen": "esbuild scripts/flights-gen.ts --bundle --platform=node --format=esm --outfile=/tmp/arrow-chess-flights-gen.mjs --log-level=warning && node /tmp/arrow-chess-flights-gen.mjs",
+    "smoke": "node scripts/ws-smoke.mjs",
+    "server": "cargo run --manifest-path server/Cargo.toml",
+    "server:release": "cargo run --release --manifest-path server/Cargo.toml"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "esbuild": "^0.24.0",
+    "typescript": "^5.6.0",
+    "vite": "^6.0.0"
+  }
+}
