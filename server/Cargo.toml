@@ -22,6 +22,9 @@ sha2 = "0.10"
 # GitHub OAuth and the numeric id behind a username; same version/features as
 # the matchmaker, so the workspace links one copy
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# Admins, measurement invites and measurements. No TLS features on purpose: the
+# database is reached over the container network, not the internet.
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "json"] }
 
 [dev-dependencies]
 # `oneshot` for the router tests in `admin`

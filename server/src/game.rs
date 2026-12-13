@@ -28,6 +28,14 @@ pub enum Seat {
 }
 
 impl Seat {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Seat::W => "w",
+      Seat::B => "b",
+      Seat::Spec => "spec",
+    }
+  }
+
   pub fn color(self) -> Option<Color> {
     match self {
       Seat::W => Some(Color::White),
@@ -71,11 +79,29 @@ pub struct Barrier {
   pub y2: f64,
 }
 
-/// Which colour each ticket seat plays (swapped by a rematch).
+/// Which colour each seat plays (swapped by a rematch).
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Colors {
   pub w: &'static str,
   pub b: &'static str,
+}
+
+/// What a subject got when it asked for a seat: a seat of this game, or none
+/// (spectator — both seats belong to somebody else).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Claim {
+  Seat(Seat),
+  Spectator,
+}
+
+impl Claim {
+  /// The seat as it goes over the internal API, `None` for a spectator.
+  pub fn seat(self) -> Option<Seat> {
+    match self {
+      Claim::Seat(seat) => Some(seat),
+      Claim::Spectator => None,
+    }
+  }
 }
 
 /// Who already asked for a rematch after the game ended.
@@ -125,10 +151,13 @@ pub struct Inner {
   barrier: Option<Barrier>,
   /// Seat W plays black after a rematch.
   swapped: bool,
+  /// The subject (`Session::sub`) that owns each seat, independent of the
+  /// colour it plays; a rematch keeps it.
+  subs: [Option<String>; 2],
   /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
-  /// A seat counts as taken once somebody connected with its ticket, even if
-  /// that socket is gone again: the ticket still owns the seat.
+  /// A seat counts as taken once somebody connected for it, even if that socket
+  /// is gone again: the subject still owns the seat.
   joined: [bool; 2],
 }
 
@@ -136,6 +165,16 @@ pub struct Game {
   pub id: String,
   pub tx: broadcast::Sender<String>,
   inner: Mutex<Inner>,
+  /// Test/smoke escape hatch: one subject may take both seats.
+  allow_self_play: bool,
+}
+
+/// `true` when `ALLOW_SELF_PLAY=1` is set (tests, smoke, not production).
+pub fn self_play_from_env() -> bool {
+  matches!(
+    std::env::var("ALLOW_SELF_PLAY"),
+    Ok(value) if !value.trim().is_empty() && value.trim() != "0"
+  )
 }
 
 pub fn epoch_ms() -> i64 {
@@ -145,9 +184,22 @@ pub fn epoch_ms() -> i64 {
     .unwrap_or(0)
 }
 
-/// Ticket seats are 0 (W) and 1 (B), independent of the colour they play.
+/// Seats are 0 (W) and 1 (B), independent of the colour they play.
 fn seat_index(seat: Seat) -> usize {
   if seat == Seat::W { 0 } else { 1 }
+}
+
+fn index_seat(index: usize) -> Seat {
+  if index == 0 { Seat::W } else { Seat::B }
+}
+
+/// The requested seat as an index; a spectator seat means "no preference".
+fn preferred_index(seat: Option<Seat>) -> Option<usize> {
+  match seat {
+    Some(Seat::W) => Some(0),
+    Some(Seat::B) => Some(1),
+    _ => None,
+  }
 }
 
 fn turn_index(chess: &Chess) -> usize {
@@ -160,10 +212,17 @@ fn turn_index(chess: &Chess) -> usize {
 
 impl Game {
   pub fn new(id: String) -> Game {
+    Game::with_self_play(id, self_play_from_env())
+  }
+
+  /// `allow_self_play` is only for tests and smoke runs: normally one subject
+  /// can only ever hold one seat of a game.
+  pub fn with_self_play(id: String, allow_self_play: bool) -> Game {
     let (tx, _rx) = broadcast::channel(BROADCAST_CAPACITY);
     Game {
       id,
       tx,
+      allow_self_play,
       inner: Mutex::new(Inner {
         chess: Chess::default(),
         status: Status::Waiting,
@@ -176,6 +235,7 @@ impl Game {
         rematch: [false, false],
         barrier: None,
         swapped: false,
+        subs: [None, None],
         seats: [None, None],
         joined: [false, false],
       }),
@@ -193,6 +253,67 @@ impl Game {
       Seat::W => inner.seats[0],
       Seat::B => inner.seats[1],
       Seat::Spec => None,
+    }
+  }
+
+  /// The seat this subject owns, if any. Seats are assigned by the matchmaker
+  /// over the internal API — never by a client.
+  pub fn seat_of(&self, sub: &str) -> Option<Seat> {
+    self.lock().seat_of(sub).map(index_seat)
+  }
+
+  /// Assigns a seat to `sub`. `preferred` is the seat the caller wants (the
+  /// matchmaker knows who joined which way); without one the first free seat is
+  /// used.
+  ///
+  /// * a subject that already holds a seat keeps it — this is what makes a
+  ///   reload or a second visit of the invite link harmless — unless
+  ///   `ALLOW_SELF_PLAY` lets it take a second one (tests only; a socket still
+  ///   resolves to the first seat the subject owns);
+  /// * a taken seat is skipped, so the second person gets the other seat
+  ///   (queue pairing, the creator of a room).
+  pub fn claim_seat(&self, preferred: Option<Seat>, sub: &str) -> Claim {
+    self.claim(preferred, sub, true)
+  }
+
+  /// Like [`Game::claim_seat`], but a taken seat is not replaced by the other
+  /// one: a seat invitation names one seat, and if somebody else holds it (or
+  /// `preferred` is `None` and the subject holds nothing) the answer is
+  /// "spectator". This is what makes an invite link useless for a second sub.
+  pub fn claim_seat_strict(&self, preferred: Option<Seat>, sub: &str) -> Claim {
+    self.claim(preferred, sub, false)
+  }
+
+  fn claim(&self, preferred: Option<Seat>, sub: &str, fallback: bool) -> Claim {
+    let wanted = preferred_index(preferred);
+    let mut inner = self.lock();
+    let held = inner.seat_of(sub);
+    if let Some(index) = held {
+      if !self.allow_self_play {
+        return Claim::Seat(index_seat(index));
+      }
+      if wanted.is_none() || wanted == Some(index) {
+        return Claim::Seat(index_seat(index));
+      }
+    }
+    let order: Vec<usize> = match (wanted, fallback) {
+      (Some(0), true) => vec![0, 1],
+      (Some(_), true) => vec![1, 0],
+      (None, true) => vec![0, 1],
+      (Some(index), false) => vec![index],
+      (None, false) => Vec::new(),
+    };
+    for index in order {
+      if inner.subs[index].is_some() {
+        continue; // somebody else holds it
+      }
+      inner.subs[index] = Some(sub.to_string());
+      return Claim::Seat(index_seat(index));
+    }
+    // both seats are taken: the subject watches (or keeps the seat it had)
+    match held {
+      Some(index) => Claim::Seat(index_seat(index)),
+      None => Claim::Spectator,
     }
   }
 
@@ -223,18 +344,14 @@ impl Game {
     .to_string()
   }
 
-  /// Claims a seat from a verified ticket. A reconnect with the same ticket
-  /// replaces the old socket; without a seat claim the socket is a spectator.
+  /// Claims the seat of a verified subject. A reconnect with the same subject
+  /// replaces the old socket; without a seat the socket is a spectator.
   ///
   /// The game starts as soon as both seats have connected at least once.
-  pub fn join(&self, connection: u64, claimed: Option<Seat>) -> Seat {
+  pub fn join(&self, connection: u64, sub: Option<&str>) -> Seat {
     let seat = {
       let mut inner = self.lock();
-      let index = match claimed {
-        Some(Seat::W) => Some(0),
-        Some(Seat::B) => Some(1),
-        _ => None,
-      };
+      let index = sub.and_then(|sub| inner.seat_of(sub));
       match index {
         None => Seat::Spec,
         Some(index) => {
@@ -245,11 +362,7 @@ impl Game {
             inner.turn_started = Some(Instant::now());
             inner.turn_began = inner.turn_started;
           }
-          if index == 0 {
-            Seat::W
-          } else {
-            Seat::B
-          }
+          index_seat(index)
         }
       }
     };
@@ -257,8 +370,8 @@ impl Game {
     seat
   }
 
-  /// The socket is gone. The seat stays owned by its ticket, the clock keeps
-  /// running — reconnect with the ticket or lose on time.
+  /// The socket is gone. The seat stays owned by its subject, the clock keeps
+  /// running — reconnect with the same identity or lose on time.
   pub fn leave(&self, connection: u64) {
     {
       let mut inner = self.lock();
@@ -356,6 +469,14 @@ impl Game {
 }
 
 impl Inner {
+  /// Index of the seat this subject owns, if any.
+  fn seat_of(&self, sub: &str) -> Option<usize> {
+    self
+      .subs
+      .iter()
+      .position(|owner| owner.as_deref() == Some(sub))
+  }
+
   fn state(&self) -> State {
     State {
       fen: self.chess.fen(),
@@ -380,7 +501,7 @@ impl Inner {
     }
   }
 
-  /// Colour of a ticket seat; a rematch swaps them.
+  /// Colour of a seat; a rematch swaps them.
   fn color_of(&self, seat: Seat) -> Option<Color> {
     match seat {
       Seat::Spec => None,
@@ -451,7 +572,7 @@ impl Inner {
     }
     self.rematch[index] = true;
     if self.rematch[0] && self.rematch[1] {
-      // a rematch swaps the colours of the two ticket seats
+      // a rematch swaps the colours of the two seats
       self.swapped = !self.swapped;
       self.reset_for_rematch();
     }
@@ -722,11 +843,24 @@ mod tests {
     inner.turn_began = inner.turn_started;
   }
 
+  /// Guests of a game; only the matchmaker hands out seats, so the tests do it
+  /// the same way: one claim per seat before anybody connects.
+  const W_SUB: &str = "g:white";
+  const B_SUB: &str = "g:black";
+  const WATCHER: &str = "g:watcher";
+
+  fn seated(allow_self_play: bool) -> Game {
+    let game = Game::with_self_play("test".to_string(), allow_self_play);
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB).seat(), Some(Seat::W));
+    assert_eq!(game.claim_seat(Some(Seat::B), B_SUB).seat(), Some(Seat::B));
+    game
+  }
+
   fn game_with_two_players() -> Game {
-    let game = Game::new("test".to_string());
-    assert_eq!(game.join(1, Some(Seat::W)), Seat::W);
-    assert_eq!(game.join(2, Some(Seat::B)), Seat::B);
-    assert_eq!(game.join(3, None), Seat::Spec);
+    let game = seated(false);
+    assert_eq!(game.join(1, Some(W_SUB)), Seat::W);
+    assert_eq!(game.join(2, Some(B_SUB)), Seat::B);
+    assert_eq!(game.join(3, Some(WATCHER)), Seat::Spec);
     game
   }
 
@@ -808,6 +942,10 @@ mod tests {
       game.drop(3, Seat::Spec, 52, 36).unwrap_err(),
       "Zuschauer können nicht ziehen"
     );
+    assert_eq!(
+      game.throw(3, Seat::Spec, 52, 0.0, -9.88).unwrap_err(),
+      "Zuschauer können nicht ziehen"
+    );
   }
 
   #[test]
@@ -830,35 +968,142 @@ mod tests {
   }
 
   #[test]
-  fn a_disconnect_keeps_the_seat_for_its_ticket() {
+  fn a_disconnect_keeps_the_seat_for_its_subject() {
     let game = game_with_two_players();
     game.leave(2);
     assert_eq!(game.state().status, Status::Playing);
-    // a socket without a ticket is only a spectator
-    assert_eq!(game.join(4, None), Seat::Spec);
-    // the ticket claims the same seat again, the game just continues
-    assert_eq!(game.join(5, Some(Seat::B)), Seat::B);
+    // a socket without a seat of its own is only a spectator
+    assert_eq!(game.join(4, Some("g:nobody")), Seat::Spec);
+    // the subject claims the same seat again, the game just continues
+    assert_eq!(game.join(5, Some(B_SUB)), Seat::B);
     assert_eq!(game.state().status, Status::Playing);
   }
 
   #[test]
   fn a_replaced_socket_cannot_move_anymore() {
     let game = game_with_two_players();
-    assert_eq!(game.join(9, Some(Seat::W)), Seat::W);
+    assert_eq!(game.join(9, Some(W_SUB)), Seat::W);
     let error = game.drop(1, Seat::W, 52, 36).unwrap_err();
     assert_eq!(error, "Dieser Sitz ist woanders verbunden");
     game.drop(9, Seat::W, 52, 36).expect("the new socket moves");
   }
 
   #[test]
-  fn a_socket_without_a_ticket_cannot_start_the_game() {
-    let game = Game::new("test".to_string());
-    assert_eq!(game.join(1, None), Seat::Spec);
+  fn a_socket_without_a_seat_cannot_start_the_game() {
+    let game = seated(false);
+    assert_eq!(game.join(1, Some("g:stranger")), Seat::Spec);
     assert_eq!(game.state().status, Status::Waiting);
-    assert_eq!(game.join(2, Some(Seat::W)), Seat::W);
+    assert_eq!(game.join(2, Some(W_SUB)), Seat::W);
     assert_eq!(game.state().status, Status::Waiting);
-    assert_eq!(game.join(3, Some(Seat::B)), Seat::B);
+    assert_eq!(game.join(3, Some(B_SUB)), Seat::B);
     assert_eq!(game.state().status, Status::Playing);
+  }
+
+  /* ---------------------------------------------------------------- *
+   * seats: the matchmaker assigns them, never the client
+   * ---------------------------------------------------------------- */
+
+  #[test]
+  fn seats_are_assigned_in_the_requested_order() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat(Some(Seat::B), B_SUB), Claim::Seat(Seat::B));
+    assert_eq!(game.seat_of(W_SUB), Some(Seat::W));
+    assert_eq!(game.seat_of(B_SUB), Some(Seat::B));
+  }
+
+  #[test]
+  fn the_free_seat_goes_to_whoever_joins() {
+    let game = Game::with_self_play("test".to_string(), false);
+    // the creator took white; a friend joining without a preference gets black
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat(None, B_SUB), Claim::Seat(Seat::B));
+    // a request for a taken seat falls back to the other free one
+    assert_eq!(game.claim_seat(Some(Seat::W), "g:third"), Claim::Spectator);
+  }
+
+  #[test]
+  fn a_subject_gets_its_own_seat_back() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    // opening the invite link in the same browser must not move it to black
+    assert_eq!(game.claim_seat(Some(Seat::B), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.seat_of(B_SUB), None);
+  }
+
+  #[test]
+  fn a_strict_claim_never_falls_back_to_the_other_seat() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(game.claim_seat_strict(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat_strict(Some(Seat::B), B_SUB), Claim::Seat(Seat::B));
+    // a second sub with the same invitation watches — even though white is
+    // free again below, an invitation is for one seat only
+    assert_eq!(game.claim_seat_strict(Some(Seat::B), "g:late"), Claim::Spectator);
+    assert_eq!(game.seat_of("g:late"), None);
+    let free = Game::with_self_play("test".to_string(), false);
+    assert_eq!(free.claim_seat_strict(Some(Seat::B), B_SUB), Claim::Seat(Seat::B));
+    assert_eq!(
+      free.claim_seat_strict(Some(Seat::B), "g:late"),
+      Claim::Spectator,
+      "white stays free, but a B invitation does not hand it out"
+    );
+    assert_eq!(free.seat_of(W_SUB), None);
+  }
+
+  #[test]
+  fn a_strict_claim_without_a_seat_is_only_a_lookup() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(game.claim_seat_strict(None, W_SUB), Claim::Spectator);
+    assert_eq!(game.seat_of(W_SUB), None, "nothing gets assigned");
+    assert_eq!(game.claim_seat_strict(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat_strict(None, W_SUB), Claim::Seat(Seat::W));
+  }
+
+  #[test]
+  fn a_foreign_subject_becomes_a_spectator_when_both_seats_are_taken() {
+    let game = seated(false);
+    assert_eq!(game.claim_seat(Some(Seat::B), WATCHER), Claim::Spectator);
+    assert_eq!(game.claim_seat(None, WATCHER), Claim::Spectator);
+    assert_eq!(game.seat_of(WATCHER), None);
+    assert_eq!(game.join(7, Some(WATCHER)), Seat::Spec);
+  }
+
+  #[test]
+  fn one_subject_cannot_take_both_seats() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat(Some(Seat::B), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.seat_of(B_SUB), None, "black is still free");
+    // the real second player still gets it
+    assert_eq!(game.claim_seat(Some(Seat::B), B_SUB), Claim::Seat(Seat::B));
+  }
+
+  #[test]
+  fn with_self_play_one_subject_takes_both_seats() {
+    let game = Game::with_self_play("test".to_string(), true);
+    assert_eq!(game.claim_seat(Some(Seat::W), W_SUB), Claim::Seat(Seat::W));
+    assert_eq!(game.claim_seat(Some(Seat::B), W_SUB), Claim::Seat(Seat::B));
+    assert_eq!(game.join(1, Some(W_SUB)), Seat::W);
+    assert_eq!(game.join(2, Some(W_SUB)), Seat::W, "one socket holds one seat");
+  }
+
+  #[test]
+  fn a_spectator_cannot_draw_a_barrier_or_ask_for_a_rematch() {
+    let game = game_with_two_players();
+    let edge = Barrier {
+      x1: 3.0,
+      y1: 3.0,
+      x2: 4.0,
+      y2: 3.0,
+    };
+    assert_eq!(
+      game.set_barrier(3, Seat::Spec, edge).unwrap_err(),
+      "Zuschauer können keine Barriere ziehen"
+    );
+    assert_eq!(
+      game.rematch(3, Seat::Spec).unwrap_err(),
+      "Zuschauer können keine Revanche fordern"
+    );
   }
 
   #[test]
@@ -1020,6 +1265,9 @@ mod tests {
     assert_eq!(state.colors.w, "b", "seat W plays black now");
     assert_eq!(state.colors.b, "w");
     assert_eq!(state.turn, "w");
+    // the seats stay with their subjects, only the colour changes
+    assert_eq!(game.seat_of(W_SUB), Some(Seat::W));
+    assert_eq!(game.seat_of(B_SUB), Some(Seat::B));
 
     assert_eq!(
       game.drop(1, Seat::W, 52, 36).unwrap_err(),

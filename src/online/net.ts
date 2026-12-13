@@ -2,7 +2,8 @@
  * Websocket + REST client for the multiplayer server.
  *
  * Protocol (JSON text frames), see README "Multiplayer":
- *   client -> server  {"type":"throw","from":<sq>,"vx":<f>,"vy":<f>}
+ *   client -> server  {"type":"auth","token":"…"}          (always the first frame)
+ *                     {"type":"throw","from":<sq>,"vx":<f>,"vy":<f>}
  *                     {"type":"drop","from":<sq>,"to":<sq>}
  *                     {"type":"promote","piece":"q"|"r"|"b"|"n"}
  *                     {"type":"rematch"}
@@ -10,13 +11,16 @@
  *                     {"type":"ping"}
  *   server -> client  {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
  *                     {"type":"state", ...}
- *                     {"type":"error","message":"..."}
- *                     {"type":"error","message":"..."}
+ *                     {"type":"error","message":"…"}
  *                     {"type":"pong"}
+ *
+ * The client never claims a seat: the matchmaker tells the game server which
+ * identity sits where, and the welcome tells this tab what it got.
  */
 
 import type { BarrierLine } from '../fling';
 import { API_BASE } from './api';
+import { authHeaders, identity } from './identity';
 
 export type ServerSeat = 'w' | 'b' | 'spec';
 
@@ -48,7 +52,7 @@ export interface ServerState {
   rematch: { w: boolean; b: boolean };
   /** The defender's barrier for this turn, `null` when none. */
   barrier: BarrierLine | null;
-  /** Which colour each ticket seat plays (a rematch swaps them). */
+  /** Which colour each seat plays (a rematch swaps them). */
   colors: { w: 'w' | 'b'; b: 'w' | 'b' };
 }
 
@@ -97,32 +101,70 @@ function queueBase(): string {
   return `${protocol}//${location.host}`;
 }
 
-/** A challenge room: the creator is white, the link carries the black seat. */
+/**
+ * A challenge room: the creator plays white. `link` carries a signed
+ * invitation for the free seat, `spectatorLink` one for watching only.
+ */
 export interface Room {
   game: string;
-  seat: 'w';
-  ws: string;
+  seat: 'w' | 'b' | null;
   link: string;
+  spectatorLink: string;
 }
 
-/** Asks the matchmaker for a room and a signed seat. */
+/** Asks the matchmaker for a room; it seats this session on white. */
 export async function createRoom(): Promise<Room> {
-  const response = await fetch(`${API_BASE}/api/rooms`, { method: 'POST' });
+  const response = await fetch(`${API_BASE}/api/rooms`, {
+    method: 'POST',
+    headers: await authHeaders(),
+  });
   if (!response.ok) {
     const detail = (await response.json().catch(() => null)) as { error?: string } | null;
     throw new Error(detail?.error ?? `Spiel konnte nicht erstellt werden (${response.status})`);
   }
   const room = (await response.json()) as Partial<Room>;
-  if (!room.game || !room.ws || !room.link) {
+  if (!room.game || !room.link) {
     throw new Error('Der Server hat keine vollständige Partie geliefert');
   }
-  return room as Room;
+  return {
+    game: room.game,
+    seat: room.seat ?? 'w',
+    link: room.link,
+    spectatorLink: room.spectatorLink ?? '',
+  };
+}
+
+export interface JoinedRoom {
+  game: string;
+  /** The seat this identity got; `null` = spectator. */
+  seat: 'w' | 'b' | null;
+}
+
+/**
+ * Asks the matchmaker for the seat this session may take in `game`.
+ *
+ * `invite` is the room invitation from the link (`?i=`); without one only a
+ * seat this subject already holds comes back. Idempotent either way.
+ */
+export async function joinRoom(game: string, invite?: string): Promise<JoinedRoom> {
+  const headers = { ...(await authHeaders()), 'content-type': 'application/json' };
+  const response = await fetch(`${API_BASE}/api/rooms/${encodeURIComponent(game)}/join`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify(invite ? { invite } : {}),
+  });
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(detail?.error ?? `Beitritt fehlgeschlagen (${response.status})`);
+  }
+  const room = (await response.json()) as Partial<JoinedRoom>;
+  if (!room.game) throw new Error('Der Server hat keine Partie geliefert');
+  return { game: room.game, seat: room.seat ?? null };
 }
 
 export interface QueueMatch {
   game: string;
   seat: 'w' | 'b';
-  ws: string;
 }
 
 export interface QueueHandle {
@@ -130,8 +172,8 @@ export interface QueueHandle {
 }
 
 /**
- * Waits in the random queue. The matchmaker answers `{type:"matched"}` with a
- * game id, a seat and the signed websocket URL for it.
+ * Waits in the random queue. The identity goes as the first websocket message;
+ * the matchmaker answers `{type:"matched"}` with the game and this side's seat.
  */
 export function joinQueue(
   onMatched: (match: QueueMatch) => void,
@@ -141,6 +183,14 @@ export function joinQueue(
   const socket = new WebSocket(`${queueBase()}/queue`);
   let closed = false;
 
+  socket.addEventListener('open', () => {
+    void identity()
+      .then(({ token }) => {
+        if (!closed) socket.send(JSON.stringify({ type: 'auth', token }));
+      })
+      .catch(() => onError('Gast-Token nicht erhältlich – bitte die Seite neu laden'));
+  });
+
   socket.addEventListener('message', (event) => {
     let message: { type?: string; message?: string } & Partial<QueueMatch>;
     try {
@@ -148,7 +198,7 @@ export function joinQueue(
     } catch {
       return;
     }
-    if (message.type === 'matched' && message.game && message.ws && message.seat) {
+    if (message.type === 'matched' && message.game && message.seat) {
       onMatched(message as QueueMatch);
     } else if (message.type === 'error') {
       onError(message.message ?? 'Die Suche ist fehlgeschlagen');
@@ -173,20 +223,39 @@ export class Connection {
   private socket: WebSocket | null = null;
   private closed = false;
   private retry = 0;
+  private authed = false;
 
   constructor(
-    private readonly url: string,
+    private readonly game: string,
+    /** Per-tab id: the server lets the same tab replace its old socket. */
+    private readonly sid: string,
     private readonly handlers: ConnectionHandlers,
   ) {}
 
+  private url(): string {
+    const base = `${wsBase()}/ws/${encodeURIComponent(this.game)}`;
+    return this.sid ? `${base}?sid=${encodeURIComponent(this.sid)}` : base;
+  }
+
   connect(): void {
     this.closed = false;
-    const socket = new WebSocket(this.url);
+    this.authed = false;
+    const socket = new WebSocket(this.url());
     this.socket = socket;
 
     socket.addEventListener('open', () => {
       this.retry = 0;
-      this.handlers.onOpen();
+      // The token never goes into the URL: the server waits for this frame.
+      void identity()
+        .then(({ token }) => {
+          if (this.socket !== socket || socket.readyState !== WebSocket.OPEN) return;
+          socket.send(JSON.stringify({ type: 'auth', token }));
+          this.authed = true;
+          this.handlers.onOpen();
+        })
+        .catch(() => {
+          this.handlers.onError('Gast-Token nicht erhältlich – bitte die Seite neu laden');
+        });
     });
 
     socket.addEventListener('message', (event) => {
@@ -218,10 +287,10 @@ export class Connection {
     });
 
     socket.addEventListener('close', () => {
-      this.socket = null;
+      if (this.socket === socket) this.socket = null;
       this.handlers.onClose();
       if (this.closed) return;
-      // seats are released on disconnect, so a plain reconnect is enough
+      // the seat belongs to the identity, so a plain reconnect is enough
       this.retry = Math.min(this.retry + 1, 6);
       const delay = 500 * this.retry;
       window.setTimeout(() => {
@@ -241,6 +310,7 @@ export class Connection {
   }
 
   private send(message: unknown): boolean {
+    if (!this.authed) return false;
     if (!this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
     this.socket.send(JSON.stringify(message));
     return true;

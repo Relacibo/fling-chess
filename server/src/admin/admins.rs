@@ -1,9 +1,9 @@
 //! "Admins": who may log in.
 //!
 //! Two sources: `ADMIN_GITHUB_IDS` from the environment (bootstrap, cannot be
-//! removed here) and the entries in `admins.json`. Adding somebody by username
-//! asks GitHub for the numeric id, because that is what a session carries;
-//! adding by e-mail stores the address and binds the id on the first login.
+//! removed here) and the `admins` table. Adding somebody by username asks
+//! GitHub for the numeric id, because that is what a session carries; adding by
+//! e-mail stores the address and binds the id on the first login.
 
 use axum::extract::{Extension, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
@@ -12,9 +12,9 @@ use axum::{Form, Router};
 use fling_protocol::now_secs;
 use serde::Deserialize;
 
-use super::store::AdminEntry;
-use super::{fmt_time, render, Admin};
+use super::{fmt_time, not_configured, render, storage_error, Admin};
 use crate::auth::Session;
+use crate::db::AdminEntry;
 use crate::html::escape;
 
 pub fn router() -> Router<Admin> {
@@ -40,6 +40,11 @@ struct AddForm {
 #[derive(Deserialize)]
 struct RemoveForm {
   key: String,
+}
+
+/// The GitHub id behind the session (the rights list stores ids).
+fn session_id(session: &Session) -> u64 {
+  session.github_id().unwrap_or(0)
 }
 
 /// `^[A-Za-z0-9-]{1,39}$` — GitHub's own rule for account names.
@@ -72,11 +77,14 @@ async fn list(
   Extension(session): Extension<Session>,
   Query(query): Query<ListQuery>,
 ) -> Response {
-  let entries = admin.store().admins().await;
-  let logins: std::collections::HashMap<u64, String> = entries
-    .iter()
-    .filter_map(|entry| Some((entry.github_id?, entry.login.clone()?)))
-    .collect();
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
+  let entries = match db.admins().await {
+    Ok(entries) => entries,
+    Err(error) => return storage_error(&error),
+  };
+  let logins = admin.login_map().await;
 
   let mut html = String::new();
   if let Some(message) = query.error.as_deref().and_then(error_message) {
@@ -126,7 +134,7 @@ async fn list(
         None => format!("#{id}"),
       },
     };
-    let remove = if entry.github_id == Some(session.id) {
+    let remove = if entry.github_id == Some(session_id(&session)) {
       "<span class=\"muted small\">das bist du</span>".to_string()
     } else {
       format!(
@@ -169,6 +177,9 @@ async fn add(
   Extension(session): Extension<Session>,
   Form(form): Form<AddForm>,
 ) -> Response {
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
   let login = form.login.trim().trim_start_matches('@').to_string();
   let email = form.email.trim().to_string();
 
@@ -193,7 +204,7 @@ async fn add(
       github_id: Some(user.id),
       login: Some(user.login),
       email: None,
-      added_by: session.id,
+      added_by: session_id(&session),
       added_at: now_secs(),
     }
   } else if !email.is_empty() {
@@ -204,14 +215,14 @@ async fn add(
       email: Some(email.to_ascii_lowercase()),
       github_id: None,
       login: None,
-      added_by: session.id,
+      added_by: session_id(&session),
       added_at: now_secs(),
     }
   } else {
     return Redirect::to("/admin/admins?error=empty").into_response();
   };
 
-  match admin.store().add_admin(entry).await {
+  match db.add_admin(entry).await {
     Ok(true) => Redirect::to("/admin/admins?notice=added").into_response(),
     Ok(false) => Redirect::to("/admin/admins?notice=exists").into_response(),
     Err(error) => {
@@ -226,11 +237,14 @@ async fn remove(
   Extension(session): Extension<Session>,
   Form(form): Form<RemoveForm>,
 ) -> Response {
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
   // nobody may lock themselves out
-  if form.key == format!("github:{}", session.id) {
+  if form.key == format!("github:{}", session_id(&session)) {
     return Redirect::to("/admin/admins?error=self").into_response();
   }
-  match admin.store().remove_admin(form.key.trim()).await {
+  match db.remove_admin(form.key.trim()).await {
     Ok(true) => Redirect::to("/admin/admins?notice=removed").into_response(),
     Ok(false) => Redirect::to("/admin/admins?error=unknown").into_response(),
     Err(error) => {
@@ -265,8 +279,9 @@ fn notice_message(code: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
   use super::*;
-  use crate::admin::{Admin, Store};
   use crate::auth::{FakeGitHub, GitHubUser};
+  use crate::db::Db;
+  use sqlx::PgPool;
   use std::collections::HashMap;
   use std::sync::Arc;
 
@@ -311,21 +326,16 @@ mod tests {
     })
   }
 
-  #[tokio::test]
-  async fn adding_by_username_stores_the_numeric_id() {
-    let dir = std::env::temp_dir().join(format!("fc-admin-add-{}", crate::measure::random_hex(10)));
-    let store = Store::new(dir.clone());
+  #[sqlx::test(migrations = "./migrations")]
+  async fn adding_by_username_stores_the_numeric_id(pool: PgPool) {
+    let db = Db::from_pool(pool);
     let admin = Admin::for_tests(
-      store.clone(),
+      db.clone(),
       "https://admin.test",
       vec![7],
       Some(fake(&[("octocat", 583_231)])),
     );
-    let session = Session {
-      id: 7,
-      login: "boot".to_string(),
-      exp: now_secs() + 60,
-    };
+    let session = fling_protocol::user_session(7, "boot");
     let response = add(
       State(admin.clone()),
       Extension(session.clone()),
@@ -336,7 +346,7 @@ mod tests {
     )
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
-    let entries = store.admins().await;
+    let entries = db.admins().await.expect("list");
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].github_id, Some(583_231));
     assert_eq!(entries[0].login.as_deref(), Some("octocat"));
@@ -353,22 +363,16 @@ mod tests {
       }),
     )
     .await;
-    assert_eq!(store.admins().await.len(), 1);
-    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(db.admins().await.expect("list").len(), 1);
   }
 
-  #[tokio::test]
-  async fn adding_a_unknown_username_reports_an_error() {
-    let dir = std::env::temp_dir().join(format!("fc-admin-add-{}", crate::measure::random_hex(10)));
-    let store = Store::new(dir.clone());
-    let admin = Admin::for_tests(store.clone(), "https://admin.test", vec![], Some(fake(&[])));
+  #[sqlx::test(migrations = "./migrations")]
+  async fn adding_a_unknown_username_reports_an_error(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let admin = Admin::for_tests(db.clone(), "https://admin.test", vec![], Some(fake(&[])));
     let response = add(
       State(admin),
-      Extension(Session {
-        id: 7,
-        login: "boot".to_string(),
-        exp: now_secs() + 60,
-      }),
+      Extension(fling_protocol::user_session(7, "boot")),
       Form(AddForm {
         login: "niemand".to_string(),
         email: String::new(),
@@ -376,52 +380,50 @@ mod tests {
     )
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
-    assert!(store.admins().await.is_empty());
-    std::fs::remove_dir_all(&dir).ok();
+    assert!(db.admins().await.expect("list").is_empty());
   }
 
-  #[tokio::test]
-  async fn nobody_can_remove_themselves() {
-    let dir = std::env::temp_dir().join(format!("fc-admin-self-{}", crate::measure::random_hex(10)));
-    let store = Store::new(dir.clone());
-    let admin = Admin::for_tests(store.clone(), "https://admin.test", vec![], None);
-    store
-      .add_admin(AdminEntry {
-        github_id: Some(7),
-        login: Some("ich".to_string()),
-        added_by: 9,
-        added_at: 1,
-        ..AdminEntry::default()
-      })
-      .await
-      .expect("entry");
+  #[sqlx::test(migrations = "./migrations")]
+  async fn nobody_can_remove_themselves(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let admin = Admin::for_tests(db.clone(), "https://admin.test", vec![], None);
+    db.add_admin(AdminEntry {
+      github_id: Some(7),
+      login: Some("ich".to_string()),
+      added_by: 9,
+      added_at: 1,
+      ..AdminEntry::default()
+    })
+    .await
+    .expect("entry");
+    db.add_admin(AdminEntry {
+      github_id: Some(9),
+      login: Some("du".to_string()),
+      added_by: 7,
+      added_at: 1,
+      ..AdminEntry::default()
+    })
+    .await
+    .expect("entry");
     let response = remove(
       State(admin.clone()),
-      Extension(Session {
-        id: 7,
-        login: "ich".to_string(),
-        exp: now_secs() + 60,
-      }),
+      Extension(fling_protocol::user_session(7, "ich")),
       Form(RemoveForm {
         key: "github:7".to_string(),
       }),
     )
     .await;
     assert_eq!(response.status(), axum::http::StatusCode::SEE_OTHER);
-    assert_eq!(store.admins().await.len(), 1);
+    assert_eq!(db.admins().await.expect("list").len(), 2);
     // somebody else may be removed
     remove(
       State(admin),
-      Extension(Session {
-        id: 7,
-        login: "ich".to_string(),
-        exp: now_secs() + 60,
-      }),
+      Extension(fling_protocol::user_session(7, "ich")),
       Form(RemoveForm {
         key: "github:9".to_string(),
       }),
     )
     .await;
-    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(db.admins().await.expect("list").len(), 1);
   }
 }

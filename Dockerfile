@@ -18,13 +18,18 @@ RUN apt-get update \
 COPY --from=build /src/target/release/arrow-chess-server /usr/local/bin/arrow-chess-server
 COPY --from=build /src/target/release/fling-matchmaker /usr/local/bin/fling-matchmaker
 ENV PORT=8080
-# Measurement uploads (only with MEASURE_SECRET); /data is a volume, so the
-# JSON files survive a container update.
-ENV MEASURE_DIR=/data/measurements
-# Admin backend data: admins.json and invites.json (same volume).
-ENV ADMIN_DATA=/data/admin
-# Login (GitHub OAuth) comes from the deployment environment:
-#   GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, SESSION_SECRET, PUBLIC_BASE_URL
-VOLUME /data
+# Admins, measurement invites and measurements live in PostgreSQL; the
+# migrations in server/migrations are embedded and run at start. Without
+# DATABASE_URL the server still plays, but /admin and the uploads answer 503
+# (no volume, nothing to keep in the container).
+# Secrets come from the deployment environment, the same values in both roles:
+#   SESSION_SECRET  sessions (fc_session + websocket token), OAuth state,
+#                   internal header between matchmaker and game server
+#   INVITE_SECRET   measurement invites and room invitations
+# Only the game server additionally uses:
+#   DATABASE_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, PUBLIC_BASE_URL,
+#   ADMIN_GITHUB_IDS
+# Both secrets are required outside local development: the binary refuses to
+# start without them (PUBLIC_BASE_URL decides what "local" means).
 EXPOSE 8080
 ENTRYPOINT ["arrow-chess-server"]

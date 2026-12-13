@@ -1118,6 +1118,7 @@ function showEnd(): void {
 /** Turns a failed upload into a sentence the test person understands. */
 function uploadProblem(status: number, detail?: string): string {
   if (status === 401) return 'Einladungslink ungültig oder abgelaufen.';
+  if (status === 403) return 'Dieser Einladungslink ist nicht mehr gültig (zurückgezogen oder abgelaufen).';
   if (status === 413) return 'Die Datei ist zu groß für den Server.';
   if (status === 429) return 'Für diesen Link sind schon genug Ergebnisse hochgeladen.';
   if (status === 503) return 'Der Server nimmt gerade keine Messungen an.';

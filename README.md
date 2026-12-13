@@ -253,44 +253,46 @@ Wer den geführten Test über einen Einladungslink aufruft
 (`/measure/?invite=<token>`), bekommt am Ende statt nur „Datei herunterladen“
 den Button **Ergebnis hochladen**: derselbe JSON-Payload wie beim Export geht an
 `POST /api/measurements` (Header `Authorization: Bearer <token>`), der Server
-legt ihn mit einem zusätzlichen Feld `upload` in `MEASURE_DIR` ab. Der Token
-verschwindet beim Laden aus der Adresszeile, der Download bleibt als Fallback
-(und nach einem Fehler) immer da. Ohne Einladungslink ändert sich nichts.
+legt ihn mit einem zusätzlichen Feld `upload` in der Tabelle `measurements` ab.
+Der Token verschwindet beim Laden aus der Adresszeile, der Download bleibt als
+Fallback (und nach einem Fehler) immer da. Ohne Einladungslink ändert sich
+nichts.
 
 Der Server braucht dafür:
 
 | Variable | Bedeutung |
 | --- | --- |
-| `MEASURE_SECRET` | HMAC-Secret der Einladungstokens. **Leer oder nicht gesetzt = keine Uploads** (Antwort 503, kein Dev-Fallback) |
-| `MEASURE_DIR` | Zielverzeichnis der JSON-Dateien, Standard `./measurements`; wird beim Start angelegt (im Container `/data/measurements`) |
+| `INVITE_SECRET` | Secret der Einladungstokens (Schlüssel `"invite"`). **Leer oder nicht gesetzt = keine Uploads** (Antwort 503, kein Dev-Fallback) — dasselbe Secret signiert die Raumeinladungen des Matchmakers |
+| `DATABASE_URL` | PostgreSQL-Verbindung (`postgres://nutzer:passwort@host:5432/db`). Leer oder nicht gesetzt = keine Uploads und keine Verwaltung (Antwort 503 „storage not configured“); das Spiel läuft weiter |
 | `MEASURE_LINK_BASE` | Basis der gedruckten Links, Standard `https://relacibo.github.io/fling-chess` |
 
-Einen Link erzeugt das Server-Binary selbst (liest `MEASURE_SECRET`, startet
-keinen Server, gibt Token und Link aus):
+Einen Link erzeugt das Server-Binary selbst (liest `INVITE_SECRET` und
+`DATABASE_URL`, startet keinen Server, gibt Token und Link aus und trägt die
+Einladung in die Datenbank ein):
 
 ```bash
 cargo run --manifest-path server/Cargo.toml -- mint-measure-invite wurf-test 30
 docker compose exec fling-chess arrow-chess-server mint-measure-invite wurf-test 30
 ```
 
-Das zweite Argument sind die Tage bis zum Ablauf (Standard 30). Die
-hochgeladenen Dateien heißen `<unix-sekunden>-<invite-id>-<zufall>.json`; pro
-Invite-ID sind es höchstens 20, der Body darf 8 MB groß sein (1–2000 Würfe).
-`MEASURE_DIR` muss im Container ein Volume sein, sonst sind die Uploads beim
-nächsten Deploy weg (`VOLUME /data` im Image).
+Das zweite Argument sind die Tage bis zum Ablauf (Standard 30). Pro Invite-ID
+sind höchstens 20 Messungen erlaubt, der Body darf 8 MB groß sein (1–2000
+Würfe); Zählung und Einfügen laufen in einer Transaktion, damit zwei parallele
+Uploads das Limit nicht überschreiten können. Der Body muss ein JSON-Objekt mit
+`version: 1` und `throws` sein und wird als `jsonb` gespeichert.
 
-Der Befehl trägt die Einladung zusätzlich in `invites.json` ein (siehe
-[Login und Admin-Backend](#login-und-admin-backend)), damit sie in der Verwaltung
-auftaucht und widerrufen werden kann. Bequemer geht das direkt dort: ein Formular
-erzeugt den Link, ein Button widerruft ihn.
+Eine Einladung muss in der Datenbank stehen: `POST /api/measurements` antwortet
+**403** für unbekannte, widerrufene und abgelaufene Einladungen. Bequemer als
+über die Kommandozeile geht das direkt in der Verwaltung: ein Formular erzeugt
+den Link, ein Button widerruft ihn.
 
 ## Login und Admin-Backend
 
 Der GitHub-Login (`/auth/...`) ist für alle da und sagt nur, **wer** jemand ist;
 das Admin-Backend (`/admin/...`) prüft zusätzlich die Rechte. Beides liefert
 **der Spielserver selbst** aus (gleiche Origin wie die API, deshalb ohne CORS).
-Kein Build-Schritt, keine Datenbank — zwei JSON-Dateien im Verzeichnis
-`ADMIN_DATA`.
+Kein Build-Schritt; Admins, Einladungen und Messungen liegen in PostgreSQL,
+das Schema bringt der Server als Migration mit.
 
 ### OAuth-App anlegen
 
@@ -311,15 +313,16 @@ zwei Anfragen (`/user`, `/user/emails`) benutzt und nicht gespeichert.
 | --- | --- |
 | `GITHUB_CLIENT_ID` | Client-ID der OAuth-App |
 | `GITHUB_CLIENT_SECRET` | Client-Secret der OAuth-App |
-| `SESSION_SECRET` | HMAC-Secret für das Session-Cookie (`fc_session`) und den OAuth-State. **Pflicht**, kein Dev-Fallback |
-| `PUBLIC_BASE_URL` | Öffentliche Basis, z. B. `https://fling-chess.rcbnet.work`; bestimmt Callback-URL und die Herkunftsprüfung. Ohne Wert `http://localhost:$PORT` |
-| `ADMIN_GITHUB_IDS` | Kommagetrennte numerische GitHub-IDs der Bootstrap-Admins; in der Oberfläche nicht entfernbar |
-| `ADMIN_DATA` | Verzeichnis für `admins.json` und `invites.json`; Standard: neben `MEASURE_DIR` (im Container `/data/admin`), sonst `./admin-data` |
+| `SESSION_SECRET` | Basis der Schlüssel für Session-Cookie (`fc_session`), OAuth-State und den internen Header. **Pflicht** außerhalb lokaler Entwicklung |
+| `PUBLIC_BASE_URL` | Öffentliche Basis, z. B. `https://fling-chess.rcbnet.work`; bestimmt Callback-URL, Herkunftsprüfung und ob die Dev-Fallbacks erlaubt sind. Ohne Wert `http://localhost:$PORT` |
+| `ADMIN_GITHUB_IDS` | Kommagetrennte numerische GitHub-IDs der Bootstrap-Admins; in der Oberfläche nicht entfernbar (stehen nur in der Umgebung, nicht in der Datenbank) |
+| `DATABASE_URL` | PostgreSQL-Verbindung, z. B. `postgres://fling:…@postgres:5432/fling`. Migrationen laufen beim Start. Fehlt sie, antworten alle `/admin`-Routen und `POST /api/measurements` mit **503 „storage not configured“**; Spiel und Login laufen weiter |
 
-Die früheren Namen `ADMIN_BASE_URL` und `ADMIN_SECRET` werden nicht mehr
-gelesen. Fehlt `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` oder `SESSION_SECRET`,
-antworten alle `/auth`- und `/admin`-Routen mit **503 „Anmeldung nicht
-eingerichtet“**.
+Die früheren Namen `ADMIN_BASE_URL`, `ADMIN_SECRET`, `MEASURE_SECRET` und
+`TICKET_SECRET` werden nicht mehr gelesen (siehe [Deployment](#deployment)).
+Fehlt `GITHUB_CLIENT_ID` oder `GITHUB_CLIENT_SECRET`, antworten alle `/auth`- und
+`/admin`-Routen mit **503 „Anmeldung nicht eingerichtet“**; ein fehlendes
+`SESSION_SECRET` bricht außerhalb lokaler Entwicklung schon den Start ab.
 
 ### Ablauf des Logins
 
@@ -328,8 +331,10 @@ eingerichtet“**.
 in einem eigenen Cookie. `GET /auth/github/callback` prüft den State gegen das
 Cookie, tauscht den Code, liest Benutzer und bestätigte E-Mails und setzt das
 Session-Cookie `fc_session` (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` außer
-bei `http://localhost…`, 7 Tage). Es enthält nur GitHub-ID, Login und Ablauf,
-keine E-Mail-Adressen. `POST /auth/logout` löscht es.
+bei `http://localhost…`, 7 Tage). Es enthält denselben Token-Typ wie das Spiel —
+`{"k":"user","sub":"gh:<id>","login":"…"}` und den Ablauf, keine
+E-Mail-Adressen; nur der Transport unterscheidet sich (Cookie statt Header bzw.
+erster WebSocket-Nachricht). `POST /auth/logout` löscht es.
 
 `next` darf nur ein Pfad auf dieser Instanz sein: genau ein führendes `/`, kein
 `//`, kein `\`, kein Schema, keine Steuerzeichen — alles andere wird `/`. Ein
@@ -343,11 +348,13 @@ mit. Deshalb ist die Herkunftsprüfung bei POST (siehe Sicherheit) Pflicht.
 
 `/admin/...` verlangt eine Session **und** Admin-Rechte: ohne Session geht es zu
 `/auth/github/login?next=<aktueller Pfad>`, mit Session aber ohne Rechte auf eine
-403-Seite „Kein Zugang“. Zugelassen ist, wer mit seiner numerischen GitHub-ID in
-`ADMIN_GITHUB_IDS` oder in `admins.json` steht, oder wessen **bestätigte**
-E-Mail dort als E-Mail-Eintrag steht: Die Adressen werden beim Login einmal
-abgefragt, ein passender Eintrag bekommt dabei die GitHub-ID — die Adresse selbst
-landet nie im Cookie. Geprüft wird bei jeder Anfrage, Entfernen wirkt sofort.
+403-Seite „Kein Zugang“. Die Rechte hängen an der `sub` der Session: Admin ist,
+wessen `sub` = `gh:<id>` mit einer ID aus `ADMIN_GITHUB_IDS` oder der Tabelle
+`admins` ist — oder wessen **bestätigte** E-Mail dort als E-Mail-Eintrag steht
+(die Adressen werden beim Login einmal abgefragt, ein passender Eintrag bekommt
+dabei die GitHub-ID; die Adresse selbst landet nie im Cookie). Eine
+**Gast-Session** (`sub = "g:…"`) hat keine GitHub-ID und kommt deshalb nie in den
+Admin-Bereich. Geprüft wird bei jeder Anfrage, Entfernen wirkt sofort.
 
 ### Erster Login
 
@@ -365,18 +372,35 @@ sind in der Oberfläche nicht entfernbar, und niemand kann sich selbst entfernen
 
 ### Einladungen, Messungen, Admins
 
-**Einladungen** erzeugt einen `MeasureInvite`-Token mit `MEASURE_SECRET` (gleiche
-Link-Basis `MEASURE_LINK_BASE` wie `mint-measure-invite`) und trägt ihn in
-`invites.json` ein: Bezeichnung (max. 40 Zeichen), Gültigkeit 1–365 Tage
-(Standard 30), Uploads pro Link, Status und der Link mit Kopier-Button.
-**Widerrufen** setzt `revoked: true`; `POST /api/measurements` antwortet dann mit
-**401**. Einladungen, die nicht in `invites.json` stehen, bleiben gültig —
-`mint-measure-invite` trägt sie ab jetzt dort ein (`created_by: 0`).
+**Einladungen** erzeugt einen `MeasureInvite`-Token mit `INVITE_SECRET` (gleiche
+Link-Basis `MEASURE_LINK_BASE` wie `mint-measure-invite`) und trägt ihn in die
+Tabelle `measure_invites` ein: Bezeichnung (max. 40 Zeichen), Gültigkeit 1–365
+Tage (Standard 30), Uploads pro Link, Status und der Link mit Kopier-Button.
+**Widerrufen** setzt `revoked_at`; `POST /api/measurements` antwortet dann mit
+**403**. Unbekannte, widerrufene und abgelaufene Einladungen werden abgelehnt —
+`mint-measure-invite` trägt seine Einladung deshalb in die Datenbank ein
+(`created_by: 0`).
 
-**Messungen** listet die Dateien aus `MEASURE_DIR` (neueste zuerst) mit
-Einladung, Name, Anzahl Würfe, Größe und Datum; `GET /admin/measurements/<datei>`
-liefert die Datei als Download. Der Dateiname wird streng geprüft (nur das
-Server-Format `<unix>-<invite-id>-<zufall>.json`), alles andere ist 404.
+**Messungen** listet die Zeilen aus `measurements` (neueste zuerst) mit ID,
+Einladung, Protokoll, Name, Größe und Datum; `GET /admin/measurements/<id>`
+liefert das gespeicherte JSON als `application/json` mit
+`Content-Disposition: attachment; filename="measurement-<id>.json"`. Die Route
+nimmt nur die numerische ID, alles andere ist 404.
+
+Das Schema steht in `server/migrations/0001_init.sql` und wird beim Start
+angewendet (`sqlx::migrate!`, eingebettet in das Binary):
+
+- `admins` — `github_id` (unique, null bis zur E-Mail-Bindung), `login`,
+  `email` (unique, klein geschrieben), `added_by`, `added_at`
+  (`CHECK (github_id IS NOT NULL OR email IS NOT NULL)`)
+- `measure_invites` — `id` (die Invite-ID aus dem Token), `label`, `created_by`,
+  `created_at`, `expires_at`, `revoked_at`
+- `measurements` — `id` (bigserial), `invite_id` (FK), `created_at`,
+  `protocol`, `name`, `size_bytes`, `body` (jsonb), Indizes auf `invite_id` und
+  `created_at`
+
+Alle Zeiten sind Unix-Sekunden in `bigint`. Sessions und Raumeinladungen bleiben
+signierte Tokens ohne Tabelle.
 
 ### Sicherheit
 
@@ -386,14 +410,15 @@ Server-Format `<unix>-<invite-id>-<zufall>.json`), alles andere ist 404.
   `SameSite=Lax` ist das die eigentliche CSRF-Absicherung.
 - Alle Werte in den Seiten werden HTML-escaped; die Seiten sind serverseitig
   gerendert, JavaScript gibt es nur für den Kopier-Button.
-- `ADMIN_DATA` gehört ins Volume (`/data`), sonst sind Admins und Einladungen
-  beim nächsten Deploy weg.
-- **Späterer Spieler-Login:** Auf der GitHub-Pages-Domain (`relacibo.github.io`)
-  kann dieses Cookie nicht mitbenutzt werden — die Seiten liegen auf einer
-  anderen Domain, das Cookie wäre dort ein Third-Party-Cookie und wird von
-  Browsern blockiert bzw. abgeschaltet. Dafür braucht es entweder ein eigenes
-  Token (z. B. ein kurzlebiges, signiertes Ticket im `localStorage`, wie bei den
-  Sitz-Tickets) oder das Frontend muss von derselben Domain ausgeliefert werden.
+- `DATABASE_URL` ist die einzige Zustandsablage: Admins, Einladungen und
+  Messungen überleben ein Deploy, weil sie in PostgreSQL stehen, nicht im
+  Container. Ohne Datenbank laufen nur Spiel und Login.
+- **Spieler-Login auf der Pages-Domain:** Das `fc_session`-Cookie lässt sich auf
+  `relacibo.github.io` nicht mitbenutzen — es wäre ein Third-Party-Cookie und
+  würde von Browsern blockiert. Deshalb ist der Transport getrennt: Admin-Seiten
+  laufen über das HttpOnly-Cookie, das Spiel über `Authorization` bzw. die erste
+  WebSocket-Nachricht. Beide tragen denselben `Session`-Token (`k`, `sub`,
+  `login`, `e`), nur mit verschiedenen Schlüsseln je Aufgabe.
 
 ### Einen Bereich ergänzen
 
@@ -403,8 +428,9 @@ Router<Admin>` (Pfade unter `/admin/...`, Handler mit `State<Admin>` und
 ein `.merge(<bereich>::router())` ergänzen — Login und Session kommen aus
 `server/src/auth/`, die Rechteprüfung (`RequireAdmin`), 503- und CSRF-Prüfung,
 Navigation und Layout vom Unterbau in `admin/mod.rs` und `html.rs`. Neue Daten
-bekommen eine eigene JSON-Datei in `store.rs` (atomar schreiben, ein Mutex um
-Lesen-Ändern-Schreiben).
+bekommen eine Tabelle in `server/migrations/` und ihre Queries in `db.rs`
+(`sqlx::query` mit `.bind()`, keine `query!`-Makros: die brauchen beim Bauen eine
+Datenbank).
 
 ## Wie es gebaut ist
 
@@ -422,6 +448,9 @@ Lesen-Ändern-Schreiben).
 - `src/online/board.ts` – die Brett-Klasse der Online-Seite; `src/sandbox/main.ts`
   benutzt sie mit zusätzlichen Optionen (`friction`, `factor`, `maxGesture`) für
   den Zugzeit-Turbo und entscheidet die Züge lokal.
+- `src/online/identity.ts` – das Gast-Token (`localStorage`, Erneuerung eine
+  Woche vor Ablauf); `net.ts` schickt es als erste Websocket-Nachricht,
+  `api.ts` hält die API-Basis.
 - `src/chess/engine.ts` – kleiner vollständiger Regelteil (Rochade, en passant,
   Umwandlung, Schach/Matt/Patt), verifiziert per Perft (Startstellung, Kiwipete,
   Bauernendspiel, Umwandlungsstellung).
@@ -448,15 +477,27 @@ Ein Client kann also kein Zielfeld fälschen.
 
 ### Starten
 
-**Entwicklung** (zwei Terminals):
+**Entwicklung** (drei Terminals, weil Matchmaker und Spielserver getrennt sind):
 
 ```bash
-# Terminal 1 – Rust-Server (Port 8080, standardmäßig)
+# Terminal 1 – Rust-Spielserver (Port 8080, standardmäßig)
 cd server && cargo run
 
-# Terminal 2 – Vite mit Proxy für /api und /ws
-npm run dev            # http://localhost:5173/ (Spiel), /prototype.html, /sandbox/
+# Terminal 2 – Matchmaker (Port 8081): Gast-Tokens, Räume, Queue
+cd matchmaker && cargo run
+# beide brauchen dasselbe SESSION_SECRET (Sessions + interner Header) und
+# dasselbe INVITE_SECRET (Raumeinladungen), sonst passen die Tokens nicht
+# zusammen. Lokal genügt PUBLIC_BASE_URL=http://localhost:… für die
+# Dev-Fallbacks
+
+# Terminal 3 – Vite mit Proxy für /api, /ws und /queue
+ARROW_CHESS_MM=http://127.0.0.1:8081 npm run dev
+# → http://localhost:5173/ (Spiel), /prototype.html, /sandbox/
 ```
+
+Wer nur zusehen will, braucht keinen Matchmaker: `npm run dev` allein reicht,
+ein `?g=<id>`-Link öffnet die Partie dann als Zuschauer (die Lobby-Buttons
+melden, dass kein Matchmaker erreichbar ist).
 
 **Produktion**:
 
@@ -469,8 +510,10 @@ cd server && cargo run --release
 Der Server liefert `dist/` selbst aus, sobald der Ordner existiert (gesucht wird
 `./dist` und `../dist`, damit `cd server && cargo run` genauso funktioniert).
 `PORT` überschreibt den Port (Default 8080). Der Vite-Proxy zeigt auf
-`http://127.0.0.1:8080`; mit `ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev`
-lässt er sich umbiegen.
+`http://127.0.0.1:8080` und für `/api/guest`, `/api/rooms` und `/queue` auf
+`ARROW_CHESS_MM` (Standard: dieselbe Adresse wie `ARROW_CHESS_SERVER`; lokal
+also `ARROW_CHESS_MM=http://127.0.0.1:8081`, wenn der Matchmaker mitläuft); mit
+`ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev` lässt er sich umbiegen.
 
 Ist Port 8080 schon belegt (auf diesem Rechner läuft dort z. B. ein
 `npx serve`), einfach einen anderen nehmen — Server und Proxy müssen zusammen
@@ -487,11 +530,13 @@ ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
 ist der alte Einzelspieler-Prototyp, `/sandbox/` der Sandkasten:
 
 - **Gegner einladen:** `POST /api/rooms` beim Matchmaker legt eine Partie an,
-  du bekommst den **weißen** Sitz und einen Link, der den **schwarzen** Sitz
-  enthält („Link kopieren“ im Kopf des Bretts). Wer den Link öffnet, spielt
-  Schwarz; jedes weitere Fenster ohne Ticket schaut zu.
+  du bekommst den **weißen** Sitz und einen Link mit einer signierten
+  **Raumeinladung** für den freien **schwarzen** Sitz („Link kopieren“ im Kopf
+  des Bretts). Nur wer diese Einladung hat, bekommt den Sitz; wer die Spiel-ID
+  kennt, kann zusehen. Ein zweiter Button kopiert einen **Zuschauer-Link** —
+  der lädt ausdrücklich nur zum Zuschauen ein, auch wenn noch ein Sitz frei ist.
 - **Zufälliger Gegner:** `WS /queue` beim Matchmaker; sobald zwei warten,
-  paart er sie und schickt beiden einen fertigen Sitz zurück.
+  paart er sie und schickt beiden ihre Partie zurück.
 
 Nach der Partie bleiben beide Wege direkt erreichbar („Neues Spiel“ /
 „Zufälliger Gegner“ unter dem Brett); „Lobby“ führt zurück. Beide Seiten haben
@@ -499,19 +544,36 @@ Nach der Partie bleiben beide Wege direkt erreichbar („Neues Spiel“ /
 wird sie lokal mitgezählt. Solange der zweite Spieler fehlt, steht „Warte auf
 Gegner“.
 
-Sitze werden nicht mehr nach „wer zuerst verbindet“ vergeben, sondern über
-**signierte Tickets**: Der Matchmaker signiert `{game, seat, exp}` mit
-`TICKET_SECRET`, der Spielserver prüft nur. Ein Ticket ist ein Sitz-Ausweis:
+Sitze hängen nicht mehr an einem Sitzplatz-Ticket, sondern an einer
+**Session**: Jeder Browser holt sich einmalig ein Gast-Token
+(`POST /api/guest`, signiert mit `SESSION_SECRET`, 90 Tage gültig) und behält
+es in `localStorage` (`arrowchess:identity`). Es enthält nur eine stabile,
+zufällige `sub` (`g:` + 22 Zeichen) — keinen Sitz. Eine GitHub-Anmeldung liefert
+denselben Typ mit `k: "user"` und `sub: "gh:<id>"`; für das Spiel ist beides
+gleichwertig, die Rolle hängt allein an der `sub`. Der Matchmaker sagt dem
+Spielserver über die interne Schnittstelle (`x-internal-secret`, ein aus
+`SESSION_SECRET` abgeleiteter Schlüssel), welche `sub` welchen Sitz bekommt,
+und der Spielserver merkt sich das pro Partie:
 
-- Ein **zweiter Socket** mit demselben Ticket wird abgelehnt, solange der erste
-  noch lebt (Server-Ping, 2 s auf Pong). Die zweite Seite zeigt „Sitz in einem
+- Der Client behauptet nie, wer er ist; er schickt nur sein Token. Welche
+  Rechte (ziehen, werfen, Barriere, Umwandlung, Revanche) jemand hat, ergibt
+  sich ausschließlich aus der Zuordnung `sub → Sitz`.
+- **Zweiter Socket derselben `sub`:** wird abgelehnt, solange der erste noch
+  lebt (Server-Ping, 2 s auf Pong). Die zweite Seite zeigt „Sitz in einem
   anderen Fenster“ und verbindet nicht weiter.
 - Antwortet der alte Socket nicht (Zombie nach Verbindungsabbruch), **übernimmt**
-  der neue ihn sofort.
+  der neue ihn sofort; ein Reload desselben Tabs (gleiche `sid`) sowieso.
+- Dieselbe `sub` bekommt immer **ihren** Sitz zurück und nie beide (außer mit
+  `ALLOW_SELF_PLAY=1`, z. B. für Tests).
+- Eine **Raumeinladung** gilt einen Tag und ist an Spiel und Sitz gebunden
+  (`{k:"room", g, r:"W"|"B"|"spectator"}`). Sie sitzt beim ersten Beitritt eine
+  `sub` auf den Sitz; danach ist sie für andere wertlos, die eigene `sub` kommt
+  damit weiter hinein.
 
-Tickets liegen pro Spiel **und Sitz** in `localStorage`; `sessionStorage` merkt
-sich den Sitz des Tabs, damit ein Reload dorthin zurückkommt. Sie stehen nie in
-der Adresszeile des Erstellers.
+In der Adresszeile steht nur noch die Spiel-ID, im `localStorage` liegen nur
+das Gast-Token und diese ID — keine Sitz-Ausweise, nichts zu fälschen, nichts,
+was abläuft. „Letzte Partie fortsetzen“ merkt sich allein die ID, den Sitz
+entscheidet der Server.
 
 Gezogen wird nur per Wurf: eine Wischbewegung, losgelassen wird spätestens
 nach **250 ms** (oder am Wischlimit). Klicks und langsame Züge bewegen nichts,
@@ -563,16 +625,20 @@ dieselbe Bahn rechnen:
   erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
   noch auf seinem Startfeld; `state.promotion` sagt, wo er landet.
 - **Revanche.** Nach der Partie können beide „Revanche" wählen; dann startet
-  dieselbe Partie neu (gleiche Sitze/Tickets) mit **getauschten Farben**.
+  dieselbe Partie neu (gleiche Sitze, gleiche Sessions) mit **getauschten
+  Farben**.
 - **Kein Patt, kein Remis.** Übrig bleibt der Zeitablauf: wem die Uhr ausgeht,
   verliert.
 
 ### Protokoll
 
-Websocket-Textframes, JSON:
+Websocket-Textframes, JSON. **Die erste Nachricht ist immer die Session** —
+Browser können bei WebSockets keine Header setzen, und ein Token in der URL
+landete in jedem Zugriffslog:
 
 ```
-Client → Server   {"type":"throw","from":<0..63>,"vx":<f>,"vy":<f>}
+Client → Server   {"type":"auth","token":"<Gast-Token>"}     (als erste Nachricht)
+                  {"type":"throw","from":<0..63>,"vx":<f>,"vy":<f>}
                   {"type":"drop","from":<0..63>,"to":<0..63>}
                   {"type":"promote","piece":"q"|"r"|"b"|"n"}
                   {"type":"ping"}
@@ -581,6 +647,10 @@ Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state
                   {"type":"error","message":"..."}
                   {"type":"pong"}
 ```
+
+Ohne gültige Session, ohne Sitz in dieser Partie oder ohne `auth`-Nachricht
+innerhalb von **3 s** ist der Socket Zuschauer (`"seat":"spec"`). Die `welcome`
+verrät keine `sub` — der Client erfährt nur seine Rolle.
 
 `state` ist
 
@@ -613,45 +683,81 @@ einer Revanche zu.
 zeigt den Bauern bis dahin noch auf `from`. Falscher Sitz, falscher Zug oder
 Unsinn im JSON kommen als `{"type":"error"}` zurück.
 
-HTTP am Spielserver: `POST /api/games` → `{"id":"..."}` (intern, braucht
-`X-Internal-Secret`, wenn `INTERNAL_SECRET` gesetzt ist), `GET /api/games/:id` →
-`{"id":"...","state":{...}}` (404 wenn unbekannt), `GET /api/health`.
+HTTP am Spielserver: `POST /api/games` → `{"id":"...","seat":"w"|null}`
+(intern: braucht `X-Internal-Secret` mit dem aus `SESSION_SECRET` abgeleiteten
+Schlüssel; mit `Authorization: Bearer <Session>` gehört dem Ersteller sofort der
+weiße Sitz — so lässt sich auch ohne Matchmaker lokal eine Partie starten),
+`GET /api/games/:id` → `{"id":"...","state":{...}}` (404 wenn unbekannt),
+`GET /api/health`.
+
+Der Sitz-Endpunkt ist rein intern: `POST /api/games/:id/seats` mit
+`{"seat":"w"|"b","sub":"...","exact":true|false}` (ohne `seat`: der erste freie)
+→ `{"seat":"w"|"b"|null,"player":true|false}`. `null` heißt „kein Sitz“ =
+Zuschauer; dieselbe `sub` bekommt ihren Sitz zurück. Mit `"exact":true` wird
+nie auf den anderen Sitz ausgewichen (`"seat":null` plus `exact` ist dann nur
+die Frage „hat diese `sub` hier einen Sitz?“).
 
 Matchmaker (eigener Prozess, öffentlich unter `/api` und `/queue`):
 
 ```
-POST /api/rooms   → {"game":"...","seat":"w","ws":"wss://…/ws/<id>?ticket=…",
-                     "link":"https://…/?g=<id>&t=<schwarzes Ticket>"}
+POST /api/guest   (Bearer = erneuern)
+                  → {"token":"…","sub":"g:…","exp":<unix>}
+POST /api/rooms   → {"game":"...","seat":"w","ws":"wss://…/ws/<id>",
+                     "link":"https://…/?g=<id>&i=<Raumeinladung>",
+                     "spectator_link":"https://…/?g=<id>&i=<Zuschauer-Einladung>"}
+POST /api/rooms/<id>/join   {"invite":"<Raumeinladung aus ?i=>"} (optional)
+                  → {"game":"...","seat":"w"|"b"|null,"ws":"wss://…/ws/<id>"}
 GET  /api/health  → {"ok":true,"queued":<n>}
-WS   /queue       → {"type":"matched","game":"…","seat":"w"|"b","ws":"wss://…"}
+WS   /queue       (erste Nachricht: {"type":"auth","token":"…"})
+                  → {"type":"matched","game":"…","seat":"w"|"b","ws":"wss://…"}
                     {"type":"error","message":"…"}
 ```
+
+`POST /api/guest` ohne Token erzeugt einen neuen Gast (max. 30 pro IP und
+Stunde), mit gültigem `Authorization: Bearer` gibt es ein neues Token mit
+**derselben** `sub`. `/api/rooms` und `/api/rooms/<id>/join` ohne gültige
+Session antworten `401`, `/queue` schließt den Socket mit Begründung.
+
+Der Beitritt vergibt einen Sitz **nur** mit gültiger Raumeinladung für dieses
+Spiel (Signatur, Art, Ablauf, Spiel-ID geprüft): `r:"W"|"B"` gibt genau diesen
+Sitz, `r:"spectator"` gibt keinen. Ohne Einladung — nur Spiel-ID, abgelaufen,
+falsches Spiel, Messungs-Einladung — bekommt nur einen Sitz zurück, wer dort
+schon einen hat, sonst schaut man zu. Eine Sitz-Einladung ist damit eine
+Einladung zum Mitspielen, kein allgemeiner Schlüssel: sobald eine `sub` den
+Sitz hat, bringt sie fremden nichts mehr.
 
 ### Tests
 
 ```bash
 npm run flights          # Wurf-Fixtures in TypeScript
-cargo test --workspace   # Perft, Fixtures, Spiel-Logik, Tickets
+cargo test --workspace   # Perft, Fixtures, Spiel-Logik, Sessions, Einladungen
 npm run build            # Typecheck + Build aller Seiten
-npm run smoke            # Spielserver: Sitze, Wurf, Fehlwurf, Reconnect
-npm run smoke:mm         # Matchmaker: Room-Link und Zufalls-Queue
+npm run smoke            # Spielserver: Session, Sitze, Wurf, Fehlwurf, Reconnect
+npm run smoke:mm         # Matchmaker: Gast-Token, Room-Link und Zufalls-Queue
 ```
 
-`scripts/ws-smoke.mjs` startet sich den Server selbst auf Port 8099, legt eine
-Partie an, verbindet Weiß, Schwarz und einen Zuschauer, wirft e2–e4, prüft dass
-beide Sockets denselben Zug sehen, dass ein zweiter Wurf von Weiß abgelehnt wird
-und dass ein Drop von Schwarz ankommt.
+`scripts/ws-smoke.mjs` startet sich den Server selbst auf Port 8099, signiert
+zwei Gastsessions mit `SESSION_SECRET`, legt eine Partie an, setzt den zweiten
+Gast über `POST /api/games/:id/seats`, verbindet beide plus einen Zuschauer,
+wirft e2–e4, prüft dass beide Sockets denselben Zug sehen, dass ein zweiter Wurf
+von Weiß abgelehnt wird, dass ein Zuschauer weder ziehen noch eine Barriere
+ziehen kann und dass ein Reconnect mit derselben `sub` den Sitz behält.
+`scripts/mm-smoke.mjs` fährt Spielserver und Matchmaker hoch und prüft
+Gast-Token (ausgeben/erneuern), Raum erstellen + beitreten (Creator Weiß, Freund
+per Sitz-Einladung Schwarz, Dritter Zuschauer), dass nur Spiel-ID, Zuschauer-,
+Messungs- und abgelaufene Einladung keinen Sitz geben, und die Queue.
 
 ### Grenzen
 
-- Alles liegt im Speicher (`HashMap`), kein DB, kein Login, keine
-  Authentifizierung: wer den Link hat, kann mitspielen. Ein Neustart des Servers
-  löscht alle Partien — ein alter Link öffnet dann eine neue, leere Partie mit
-  derselben ID (jede unbekannte ID wird beim Verbinden angelegt).
-- Reconnect über das Ticket (Reload, kurzer Verbindungsabbruch); die Seite
-  verbindet automatisch neu. Ein Sitz bleibt dem Ticket zugeordnet, auch wenn
+- Alles liegt im Speicher (`HashMap`), kein DB, keine Konten: eine Gastsession
+  ist die einzige „Anmeldung“ im Spiel (der GitHub-Login ist für Admins da).
+  Ein Neustart des Servers löscht alle Partien — ein alter Link öffnet dann eine
+  neue, leere Partie mit derselben ID (jede unbekannte ID wird beim Verbinden
+  angelegt).
+- Reconnect über die Session (Reload, kurzer Verbindungsabbruch); die Seite
+  verbindet automatisch neu. Ein Sitz bleibt der `sub` zugeordnet, auch wenn
   der Socket weg ist — die Uhr läuft weiter, notfalls verliert man auf Zeit.
-- Zwei gleichzeitig offene Fenster mit demselben Ticket: das zweite wird
+- Zwei gleichzeitig offene Fenster mit derselben Session: das zweite wird
   abgewiesen („Sitz in einem anderen Fenster“), bis das erste geschlossen ist.
 - Kein Rematch mit demselben Gegner: nach der Partie gibt es einen neuen
   Challenge-Link oder die Queue. Kein Rating, keine Accounts.
@@ -679,21 +785,43 @@ offenlegen.
 - **Spielserver + Matchmaker:** <https://fling-chess.rcbnet.work> — ein Image,
   zwei Compose-Services auf `ovilava` hinter Traefik:
   `fling-chess` (WebSocket unter `/ws/:id`) und `fling-chess-mm`
-  (`/api/rooms`, `/api/health`, `/queue`). Beide bekommen
-  `TICKET_SECRET`/`INTERNAL_SECRET` aus `/home/reinhard/docker/fling-chess.env`;
-  `ALLOWED_ORIGINS` steht auf `https://relacibo.github.io`.
+  (`/api/guest`, `/api/rooms`, `/api/health`, `/queue`). Beide bekommen
+  `SESSION_SECRET` (Sessions, OAuth-State und der interne Header) und
+  `INVITE_SECRET` (Mess- und Raumeinladungen) aus
+  `/home/reinhard/docker/fling-chess.env` — die Werte müssen auf **beiden**
+  Services gleich sein, sonst passen Tokens und interner Header nicht zusammen.
+  `ALLOWED_ORIGINS` steht auf `https://relacibo.github.io`. Hinter Traefik setzt
+  der Matchmaker `TRUST_FORWARDED=1`, damit das Gast-Limit pro IP die echte
+  Client-Adresse sieht (`X-Forwarded-For`, erster Eintrag).
   Nur `fling-chess` bekommt zusätzlich `/home/reinhard/docker/fling-chess-admin.env`
-  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_SECRET`, `MEASURE_SECRET`,
-  `PUBLIC_BASE_URL`, `ADMIN_GITHUB_IDS`) und das Volume
-  `./binds/fling-chess:/data` (Messungen und Admin-Daten). Ein eigener
+  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `PUBLIC_BASE_URL`,
+  `ADMIN_GITHUB_IDS`) und `DATABASE_URL`. Ein eigener
   Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth` und
   `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim Matchmaker,
   der sonst alles unter `/api` bekommt.
   Das Image `ghcr.io/relacibo/fling-chess-server:latest` baut
   `.github/workflows/server.yml` und deployt beide Services per SSH.
+- **Datenbank:** Der Spielserver braucht einen eigenen Postgres. Läuft im
+  Docker-Netz schon einer, bekommt er dort eine eigene Datenbank und einen
+  eigenen Nutzer — kein Superuser, kein fremdes Schema:
+
+  ```sql
+  CREATE USER fling WITH PASSWORD '…';
+  CREATE DATABASE fling OWNER fling;
+  ```
+
+  `DATABASE_URL=postgres://fling:…@postgres:5432/fling` zeigt darauf; die
+  Migrationen (`server/migrations/`) laufen beim Start, ein Volume im Container
+  ist nicht mehr nötig — Admins, Einladungen und Messungen liegen in der
+  Datenbank. Fehlt `DATABASE_URL`, startet der Server trotzdem: Spiel und Login
+  gehen, `/admin` und `POST /api/measurements` antworten **503 „storage not
+  configured“**. Eine gesetzte, aber nicht erreichbare Datenbank bricht den Start
+  dagegen ab.
 - **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
-  `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`), und der
-  Release-Server liefert `dist/` selbst aus.
+  `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`) und `/api/guest`,
+  `/api/rooms` sowie `/queue` an `ARROW_CHESS_MM` (Standard: dieselbe Adresse —
+  lokal also `ARROW_CHESS_MM=http://127.0.0.1:8081` setzen, wenn der Matchmaker
+  mitläuft). Der Release-Server liefert `dist/` selbst aus.
 
 Pages-Build von Hand:
 
@@ -704,9 +832,32 @@ VITE_WS_BASE=wss://fling-chess.rcbnet.work \
 npm run build
 ```
 
-Der Server kennt drei Umgebungsvariablen: `PORT` (Standard 8080),
-`ALLOWED_ORIGINS` (kommagetrennt; leer = jede Origin) und für Mess-Uploads
-`MEASURE_SECRET`/`MEASURE_DIR` (siehe „Messungen hochladen"). Dazu kommen die
-`ADMIN_*`, `GITHUB_*`- und `SESSION_SECRET`/`PUBLIC_BASE_URL` des
+Beide Dienste lesen **`SESSION_SECRET`** und **`INVITE_SECRET`**. Daraus werden
+per HMAC-SHA256 getrennte Schlüssel abgeleitet (`"session"`, `"oauth-state"`,
+`"internal"` bzw. `"invite"`), damit ein Token der einen Aufgabe nie als Token
+einer anderen gilt. Fehlt einer der beiden Werte und ist `PUBLIC_BASE_URL` nicht
+lokal (`http://localhost…`, `http://127.0.0.1…`), bricht der Start mit einer
+Fehlermeldung ab; lokal gibt es Dev-Schlüssel mit Warnung. Ausnahme:
+Mess-Uploads und Mess-Einladungen brauchen ein echtes `INVITE_SECRET`, sonst
+antworten sie **503** (kein Dev-Fallback).
+
+Der Spielserver kennt zusätzlich `PORT` (Standard 8080), `ALLOWED_ORIGINS`
+(kommagetrennt; leer = jede Origin), `ALLOW_SELF_PLAY` (nur Tests: eine `sub`
+darf beide Sitze halten), `DATABASE_URL` und `MEASURE_LINK_BASE` (siehe
+„Messungen hochladen") und die `ADMIN_*`, `GITHUB_*`- und `PUBLIC_BASE_URL` des
 [Logins und Admin-Backends](#login-und-admin-backend). `GET /api/health` liefert
 `{"ok":true,"games":<n>}` für Monitoring und Healthchecks.
+
+Der Matchmaker kennt zusätzlich `PORT` (Standard 8081), `GAME_URL`,
+`PUBLIC_WS_BASE`, `PUBLIC_APP_URL`, `ALLOWED_ORIGINS`, `TRUST_FORWARDED` (nur
+hinter dem eigenen Proxy: `X-Forwarded-For` für das Gast-Limit) und
+`ALLOW_SELF_PLAY`.
+
+Entfallen sind `TICKET_SECRET`, `IDENTITY_SECRET`, `INTERNAL_SECRET`,
+`MEASURE_SECRET`, `MEASURE_DIR` und `ADMIN_DATA`; sie werden nicht mehr gelesen
+(der Inhalt von `MEASURE_DIR`/`ADMIN_DATA` wird nicht migriert — alte
+`admins.json`, `invites.json` und Messdateien bleiben liegen). Wer von
+`MEASURE_SECRET` kommt, setzt stattdessen `INVITE_SECRET` — bestehende
+Mess-Einladungslinks werden dabei ungültig (anderer Schlüssel), müssen also neu
+erzeugt werden. Auch angemeldete Admins müssen sich einmal neu anmelden, weil das
+Session-Cookie jetzt einen anderen Payload trägt.

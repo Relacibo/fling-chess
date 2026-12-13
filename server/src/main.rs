@@ -1,9 +1,11 @@
 //! Arrow Chess multiplayer server.
 //!
 //! * `POST /api/games`        – create a game, returns `{"id": "..."}`
+//! * `POST /api/games/:id/seats` – internal: assign a seat to a session `sub`
 //! * `GET  /api/games/:id`    – current state of a game
 //! * `POST /api/measurements` – measurement upload with an invite token
-//! * `GET  /ws/:id`           – websocket: first socket white, second black, rest spectators
+//! * `GET  /ws/:id`           – websocket: first message `{"type":"auth",...}`
+//!   decides the role, everybody else watches
 //! * `/auth/...`              – GitHub login (session cookie, `next`)
 //! * `/admin/...`             – admin backend on top of that session (see `admin`)
 //!
@@ -12,11 +14,14 @@
 //! * anything else            – `dist/` (when it exists), i.e. the Vite build
 //!
 //! The server is authoritative for the throw physics: clients send an impulse,
-//! the landing square is recomputed here.
+//! the landing square is recomputed here. It is also authoritative for the
+//! seats: a game remembers which `sub` owns which seat, and a socket only gets
+//! the rights of the seat it was assigned.
 
 mod admin;
 mod auth;
 mod chess;
+mod db;
 mod env;
 mod fling;
 mod game;
@@ -48,62 +53,71 @@ use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 
 use chess::PieceKind;
-use fling_protocol::{now_secs, sign_invite, verify, verify_invite, Seat as TicketSeat};
-use game::{Game, Seat};
+use fling_protocol::{
+  now_secs, sign_invite, verify_measure_invite, verify_session, Invite, Keys, Seat as WireSeat,
+};
+use game::{Claim, Game, Seat};
 
 #[derive(Deserialize)]
 struct WsQuery {
-  ticket: Option<String>,
   sid: Option<String>,
 }
 
-/// Shared with the matchmaker. Dev default keeps `cargo run` simple.
-fn ticket_secret() -> Vec<u8> {
-  match std::env::var("TICKET_SECRET") {
-    Ok(value) if !value.is_empty() => value.into_bytes(),
-    _ => {
-      tracing::warn!("TICKET_SECRET is unset — using the development secret");
-      b"dev-secret".to_vec()
-    }
-  }
+/// How long a socket may take to send its `auth` message. Without one it is a
+/// spectator, it never gets a seat.
+const AUTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// The caller's session, if the request carries a valid one.
+///
+/// Guests and logged-in people are both fine: the role of a `sub` is decided by
+/// the game, not by the token kind.
+fn bearer_session(secrets: &Keys, headers: &HeaderMap) -> Option<fling_protocol::Session> {
+  headers
+    .get(AUTHORIZATION)
+    .and_then(|value| value.to_str().ok())
+    .and_then(|value| value.strip_prefix("Bearer "))
+    .map(str::trim)
+    .filter(|token| !token.is_empty())
+    .and_then(|token| verify_session(secrets.session(), token))
 }
 
-#[derive(Clone, Default)]
+fn bearer_sub(secrets: &Keys, headers: &HeaderMap) -> Option<String> {
+  bearer_session(secrets, headers).map(|session| session.sub)
+}
+
+#[derive(Clone)]
 struct App {
   games: Arc<Mutex<HashMap<String, Arc<Game>>>>,
   /// Control channel per live socket, used to ping the owner of a seat.
   controls: Controls,
-  /// `None` = no `MEASURE_SECRET`: measurement uploads answer 503.
+  /// Derived keys; `SESSION_SECRET` and `INVITE_SECRET` live here.
+  secrets: Arc<Keys>,
+  /// `None` = no `INVITE_SECRET`: measurement uploads answer 503.
   measure: Option<MeasureUpload>,
-  /// Admin backend; only its store matters here (revoked invites).
-  admin: Option<admin::Admin>,
+  /// `None` = no `DATABASE_URL`: `/admin` and the uploads answer 503.
+  db: Option<db::Db>,
 }
 
-/// Where measurement uploads go and how they are signed.
+/// What measurement uploads need to be signed. The documents themselves go to
+/// the database (the `db` field of [`App`]).
 #[derive(Clone)]
 struct MeasureUpload {
   secret: Vec<u8>,
-  dir: std::path::PathBuf,
 }
 
 impl MeasureUpload {
-  /// Reads `MEASURE_SECRET` / `MEASURE_DIR` and makes sure the directory exists.
+  /// Takes the `"invite"` key of `INVITE_SECRET`.
   ///
-  /// No development fallback on purpose: without a secret there is no upload.
-  fn from_env() -> Option<MeasureUpload> {
-    let secret = env::non_empty("MEASURE_SECRET");
-    let Some(secret) = secret else {
-      tracing::warn!("MEASURE_SECRET is unset — measurement uploads are disabled");
+  /// No development fallback on purpose: without `INVITE_SECRET` there is no
+  /// upload, in development too.
+  fn from_env(secrets: &Keys) -> Option<MeasureUpload> {
+    let Some(secret) = secrets.measurement_invite() else {
+      tracing::warn!("INVITE_SECRET is unset — measurement uploads are disabled");
       return None;
     };
-    let dir = measure::dir_from_env();
-    match std::fs::create_dir_all(&dir) {
-      Ok(()) => tracing::info!("measurement uploads: {}", dir.display()),
-      Err(error) => tracing::warn!("cannot create {}: {error}", dir.display()),
-    }
+    tracing::info!("measurement uploads: postgres");
     Some(MeasureUpload {
-      secret: secret.into_bytes(),
-      dir,
+      secret: secret.to_vec(),
     })
   }
 }
@@ -145,28 +159,105 @@ fn new_game_id() -> String {
   id
 }
 
+/// `true` when the request may use the internal API (`x-internal-secret`).
+///
+/// Creating games and handing out seats is the matchmaker's job; the public
+/// proxy does not even route here, but the header keeps a leaked container port
+/// harmless. The value is the `"internal"` key derived from `SESSION_SECRET`,
+/// which both services share, compared without stopping at the first byte.
+fn internal_request(secrets: &Keys, headers: &HeaderMap) -> bool {
+  let Some(given) = headers
+    .get("x-internal-secret")
+    .and_then(|value| value.to_str().ok())
+  else {
+    return false;
+  };
+  fling_protocol::constant_time_eq(given.as_bytes(), secrets.internal_header().as_bytes())
+}
+
+const NOT_INTERNAL: &str = "nur intern";
+
+/// `POST /api/games` → `{"id": "…", "seat": "w"|null}`.
+///
+/// With `Authorization: Bearer <identity>` the creator owns seat W right away —
+/// that is the local way to start a game without a matchmaker.
 async fn create_game(State(app): State<App>, headers: HeaderMap) -> Response {
-  // Creating games is the matchmaker's job; the public proxy does not even
-  // route here, but the header keeps a leaked container port harmless.
-  if let Ok(secret) = std::env::var("INTERNAL_SECRET") {
-    if !secret.is_empty() {
-      let given = headers
-        .get("x-internal-secret")
-        .and_then(|value| value.to_str().ok());
-      if given != Some(secret.as_str()) {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "nur intern" }))).into_response();
-      }
-    }
+  if !internal_request(&app.secrets, &headers) {
+    return api_error(StatusCode::FORBIDDEN, NOT_INTERNAL);
   }
-  let id = loop {
+  let creator = bearer_sub(&app.secrets, &headers);
+  let (id, seat) = loop {
     let candidate = new_game_id();
     let mut games = app.games.lock().unwrap();
     if !games.contains_key(&candidate) {
-      games.insert(candidate.clone(), Arc::new(Game::new(candidate.clone())));
-      break candidate;
+      let game = Arc::new(Game::new(candidate.clone()));
+      let seat = creator
+        .as_deref()
+        .and_then(|sub| game.claim_seat(Some(Seat::W), sub).seat());
+      games.insert(candidate.clone(), game);
+      break (candidate, seat);
     }
   };
-  Json(json!({ "id": id })).into_response()
+  Json(json!({ "id": id, "seat": seat.map(|seat| seat.as_str()) })).into_response()
+}
+
+#[derive(Deserialize)]
+struct SeatClaim {
+  /// The seat the caller wants; without one the first free seat is used.
+  seat: Option<WireSeat>,
+  /// `Session::sub` of the player the matchmaker is seating.
+  sub: String,
+  /// Only the named seat, never the other one: a seat invitation names a seat,
+  /// and a taken seat means watching. Without `seat` this is "the seat this
+  /// subject already holds, or none".
+  #[serde(default)]
+  exact: bool,
+}
+
+/// A `sub` is opaque, but it ends up in memory and log lines: keep it short and
+/// boring. Guests are `g:` + 22 base64url chars.
+fn sub_is_plausible(sub: &str) -> bool {
+  (2..=64).contains(&sub.len())
+    && sub
+      .chars()
+      .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+}
+
+/// `POST /api/games/:id/seats` → `{"seat": "w"|"b"|null, "player": bool}`.
+///
+/// Internal: the matchmaker is the only one who may seat somebody. The rule
+/// "one subject, one seat" lives in [`Game::claim_seat`].
+async fn claim_seat(
+  State(app): State<App>,
+  UrlPath(id): UrlPath<String>,
+  headers: HeaderMap,
+  Json(body): Json<SeatClaim>,
+) -> Response {
+  if !internal_request(&app.secrets, &headers) {
+    return api_error(StatusCode::FORBIDDEN, NOT_INTERNAL);
+  }
+  if !sub_is_plausible(&body.sub) {
+    return api_error(StatusCode::BAD_REQUEST, "Ungültige sub");
+  }
+  let game = app.games.lock().unwrap().get(&id).cloned();
+  let Some(game) = game else {
+    return api_error(StatusCode::NOT_FOUND, "Spiel nicht gefunden");
+  };
+  let preferred = body.seat.map(|seat| match seat {
+    WireSeat::W => Seat::W,
+    WireSeat::B => Seat::B,
+  });
+  let claim = if body.exact {
+    game.claim_seat_strict(preferred, &body.sub)
+  } else {
+    game.claim_seat(preferred, &body.sub)
+  };
+  let seat = claim.seat();
+  Json(json!({
+    "seat": seat.map(|seat| seat.as_str()),
+    "player": matches!(claim, Claim::Seat(_)),
+  }))
+  .into_response()
 }
 
 async fn health(State(app): State<App>) -> Json<Value> {
@@ -197,8 +288,10 @@ fn api_error(status: StatusCode, message: &str) -> Response {
 /// `POST /api/measurements` with `Authorization: Bearer <invite-token>`.
 ///
 /// The body is the frontend's export JSON (`{version, name, created, throws}`);
-/// we only add an `upload` object and write it to `MEASURE_DIR`. Paths never
-/// take anything from the body: the file name is time + invite id + random.
+/// we only add an `upload` object and store it in the `measurements` table.
+/// Invite check, upload limit and insert happen in one transaction (see
+/// [`db::Db::insert_measurement`]), so two parallel uploads cannot both slip
+/// past the limit.
 async fn upload_measurement(
   State(app): State<App>,
   headers: HeaderMap,
@@ -210,31 +303,34 @@ async fn upload_measurement(
       "Messungen sind nicht eingerichtet",
     );
   };
+  let Some(db) = app.db.as_ref() else {
+    return api_error(StatusCode::SERVICE_UNAVAILABLE, "storage not configured");
+  };
   let token = headers
     .get(AUTHORIZATION)
     .and_then(|value| value.to_str().ok())
     .and_then(|value| value.strip_prefix("Bearer "))
     .map(str::trim);
-  let Some(invite) = token.and_then(|value| verify_invite(&config.secret, value)) else {
+  let Some(invite) = token.and_then(|value| verify_measure_invite(&config.secret, value)) else {
     return api_error(
       StatusCode::UNAUTHORIZED,
       "Einladungslink ungültig oder abgelaufen",
     );
   };
-  // the id ends up in a file name: only the signed form we hand out is allowed
+  // the id is the primary key of the invite row: only the signed form we hand
+  // out is allowed
   let invite_id = invite.i.to_ascii_lowercase();
   if invite_id.len() != 8 || !invite_id.chars().all(|c| c.is_ascii_hexdigit()) {
     return api_error(StatusCode::UNAUTHORIZED, "Einladungslink ungültig");
   }
-  // an invite the admin backend knows and revoked is worth no more than an
-  // invalid one; unknown ids (minted by an older binary) stay valid
-  if let Some(admin) = app.admin.as_ref() {
-    if admin.revoked(&invite_id).await {
-      return api_error(
-        StatusCode::UNAUTHORIZED,
-        "Dieser Einladungslink wurde zurückgezogen",
-      );
-    }
+  // a revoked link is worth no more than an invalid one. This is the cheap
+  // first look, so a revoked link costs no body parsing; the transaction below
+  // is the authoritative check (unknown and expired invites included).
+  if matches!(db.is_revoked(&invite_id).await, Ok(true)) {
+    return api_error(
+      StatusCode::FORBIDDEN,
+      "Dieser Einladungslink wurde zurückgezogen",
+    );
   }
   if body.len() > measure::MAX_UPLOAD_BYTES {
     return api_error(
@@ -251,7 +347,8 @@ async fn upload_measurement(
   if value.get("version").and_then(Value::as_u64) != Some(1) {
     return api_error(StatusCode::BAD_REQUEST, "Erwartet wird version 1");
   }
-  let count = match value.get("throws").and_then(Value::as_array).map(Vec::len) {
+  let throws = value.get("throws").and_then(Value::as_array);
+  let count = match throws.map(Vec::len) {
     Some(count) if (1..=measure::MAX_THROWS).contains(&count) => count,
     _ => {
       return api_error(
@@ -263,12 +360,21 @@ async fn upload_measurement(
       )
     }
   };
-  if measure::uploads_for(&config.dir, &invite_id) >= measure::MAX_UPLOADS {
-    return api_error(
-      StatusCode::TOO_MANY_REQUESTS,
-      "Für diesen Link sind schon genug Ergebnisse hochgeladen",
-    );
-  }
+  // the guided test writes its protocol per throw, not at the top
+  let protocol = value
+    .get("protocol")
+    .and_then(Value::as_str)
+    .or_else(|| {
+      throws
+        .and_then(|throws| throws.first())
+        .and_then(|throw| throw.get("protocol"))
+        .and_then(Value::as_str)
+    })
+    .map(str::to_string);
+  let name = value
+    .get("name")
+    .and_then(Value::as_str)
+    .map(str::to_string);
 
   let received = now_secs();
   if let Value::Object(map) = &mut value {
@@ -277,20 +383,48 @@ async fn upload_measurement(
       json!({ "invite": invite_id, "label": invite.n, "received": received }),
     );
   }
-  let bytes = match serde_json::to_vec_pretty(&value) {
-    Ok(bytes) => bytes,
-    Err(error) => {
-      tracing::warn!("measurement serialisation failed: {error}");
+  let size = body.len() as i64;
+  let stored = db
+    .insert_measurement(db::NewMeasurement {
+      invite_id: invite_id.clone(),
+      created_at: received,
+      protocol,
+      name,
+      size_bytes: size,
+      body: value,
+    })
+    .await;
+  let id = match stored {
+    Ok(id) => id,
+    Err(db::UploadError::Forbidden) => {
+      return api_error(
+        StatusCode::FORBIDDEN,
+        "Dieser Einladungslink gilt nicht (mehr)",
+      )
+    }
+    Err(db::UploadError::TooMany) => {
+      return api_error(
+        StatusCode::TOO_MANY_REQUESTS,
+        "Für diesen Link sind schon genug Ergebnisse hochgeladen",
+      )
+    }
+    Err(db::UploadError::InvalidBody) => {
+      return api_error(
+        StatusCode::BAD_REQUEST,
+        "Der Body lässt sich nicht speichern",
+      )
+    }
+    Err(db::UploadError::Storage(error)) => {
+      tracing::warn!("cannot store measurement: {error}");
       return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Schreiben fehlgeschlagen");
     }
   };
-  let file = format!("{received}-{invite_id}-{}.json", measure::random_hex(8));
-  if let Err(error) = measure::write_atomically(&config.dir, &file, &bytes) {
-    tracing::warn!("cannot write {}: {error}", config.dir.join(&file).display());
-    return api_error(StatusCode::INTERNAL_SERVER_ERROR, "Schreiben fehlgeschlagen");
-  }
-  tracing::info!("measurement {file}: {count} throws, invite {invite_id}");
-  (StatusCode::CREATED, Json(json!({ "ok": true, "file": file }))).into_response()
+  tracing::info!("measurement {id}: {count} throws, invite {invite_id}");
+  (
+    StatusCode::CREATED,
+    Json(json!({ "ok": true, "id": id, "file": format!("measurement-{id}.json") })),
+  )
+    .into_response()
 }
 
 async fn ws_handler(
@@ -299,17 +433,9 @@ async fn ws_handler(
   Query(query): Query<WsQuery>,
   ws: WebSocketUpgrade,
 ) -> Response {
-  // A valid ticket claims its seat; anything else (and every extra socket) is a
-  // spectator. Reloading with the same ticket reconnects the same seat.
-  let claimed = query
-    .ticket
-    .as_deref()
-    .and_then(|value| verify(&ticket_secret(), value))
-    .filter(|ticket| ticket.g == id)
-    .map(|ticket| match ticket.s {
-      TicketSeat::W => Seat::W,
-      TicketSeat::B => Seat::B,
-    });
+  // The seats were assigned by the matchmaker; this socket only has to prove
+  // which subject it is. Everybody else — no valid token, no seat, no auth
+  // message within `AUTH_TIMEOUT` — watches.
   let game = {
     let mut games = app.games.lock().unwrap();
     games
@@ -318,18 +444,49 @@ async fn ws_handler(
       .clone()
   };
   let controls = app.controls.clone();
-  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed, query.sid, controls))
+  let secrets = app.secrets.clone();
+  ws.on_upgrade(move |socket| handle_socket(socket, game, query.sid, controls, secrets))
+}
+
+/// Reads the first frame: `{"type":"auth","token":"…"}`.
+///
+/// The token is a [`fling_protocol::Session`] — guest or login, the role comes
+/// from the `sub` alone. Returns the subject and, when the frame was something
+/// else, that frame so it is not lost.
+async fn read_auth(
+  incoming: &mut futures_util::stream::SplitStream<WebSocket>,
+  secrets: &Keys,
+) -> (Option<String>, Option<Value>) {
+  let frame = tokio::time::timeout(AUTH_TIMEOUT, incoming.next()).await;
+  let Ok(Some(Ok(Message::Text(text)))) = frame else {
+    return (None, None);
+  };
+  let Ok(value) = serde_json::from_str::<Value>(text.as_str()) else {
+    return (None, None);
+  };
+  if value.get("type").and_then(Value::as_str) != Some("auth") {
+    return (None, Some(value));
+  }
+  let sub = value
+    .get("token")
+    .and_then(Value::as_str)
+    .and_then(|token| verify_session(secrets.session(), token))
+    .map(|session| session.sub);
+  (sub, None)
 }
 
 async fn handle_socket(
   socket: WebSocket,
   game: Arc<Game>,
-  claimed: Option<Seat>,
   sid: Option<String>,
   controls: Controls,
+  secrets: Arc<Keys>,
 ) {
   let connection = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
   let (mut sender, mut incoming) = socket.split();
+
+  let (sub, first) = read_auth(&mut incoming, &secrets).await;
+  let claimed = sub.as_deref().and_then(|sub| game.seat_of(sub));
 
   // A second socket for a seat that is still held: take over only when the
   // holder does not answer a ping (a zombie from a dropped connection).
@@ -356,7 +513,7 @@ async fn handle_socket(
     }
   }
 
-  let seat = game.join(connection, claimed);
+  let seat = game.join(connection, sub.as_deref());
   let (control_tx, mut control_rx) = mpsc::unbounded_channel::<Control>();
   controls
     .lock()
@@ -376,6 +533,17 @@ async fn handle_socket(
   // subscribe after the welcome: the state in the welcome is already current
   let mut receiver = game.subscribe();
   let mut probe: Option<(oneshot::Sender<bool>, TokioInstant)> = None;
+
+  // a frame that arrived before/without auth is handled like any other
+  if let Some(value) = first {
+    if let Some(reply) = handle_client_message(&game, connection, seat, &value) {
+      if sender.send(Message::Text(reply.into())).await.is_err() {
+        controls.lock().unwrap().remove(&connection);
+        game.leave(connection);
+        return;
+      }
+    }
+  }
 
   loop {
     tokio::select! {
@@ -599,10 +767,11 @@ fn cors_layer() -> CorsLayer {
 
 /// `mint-measure-invite <label> [days=30]` — prints token and link, then exits.
 ///
-/// Needs `MEASURE_SECRET` (the same the running server has); `MEASURE_LINK_BASE`
-/// only changes the printed link and never touches the signature. The invite is
-/// also written to `invites.json` (with `created_by: 0`) so the admin backend
-/// lists it and can revoke it later.
+/// Needs `INVITE_SECRET` (the same the running server has) and `DATABASE_URL`;
+/// `MEASURE_LINK_BASE` only changes the printed link and never touches the
+/// signature. The invite is stored in `measure_invites` (with `created_by: 0`)
+/// so the admin backend lists it and the upload route accepts it — it accepts
+/// nothing that no admin and no command line ever stored.
 async fn mint_measure_invite(args: &[String]) -> ! {
   let label = args.first().map(|label| label.trim()).filter(|label| !label.is_empty());
   let Some(label) = label else {
@@ -619,16 +788,32 @@ async fn mint_measure_invite(args: &[String]) -> ! {
       }
     },
   };
-  let Some(secret) = env::non_empty("MEASURE_SECRET") else {
-    eprintln!("MEASURE_SECRET ist nicht gesetzt — damit kann kein Link signiert werden");
+  let Some(secret) = env::non_empty("INVITE_SECRET") else {
+    eprintln!("INVITE_SECRET ist nicht gesetzt — damit kann kein Link signiert werden");
     std::process::exit(1);
+  };
+  let Some(url) = env::non_empty("DATABASE_URL") else {
+    eprintln!(
+      "DATABASE_URL ist nicht gesetzt — die Einladung würde nirgends gespeichert \
+       und der Server würde sie ablehnen"
+    );
+    std::process::exit(1);
+  };
+  let db = match db::Db::connect(&url).await {
+    Ok(db) => db,
+    Err(error) => {
+      eprintln!("Datenbank nicht nutzbar: {error}");
+      std::process::exit(1);
+    }
   };
   let base = measure::link_base();
   let invite = measure::new_invite(label, days);
-  let token = sign_invite(secret.as_bytes(), &invite);
+  let token = sign_invite(
+    &fling_protocol::derive_key(secret.as_bytes(), "invite"),
+    &Invite::Measure(invite.clone()),
+  );
 
-  let store = admin::Store::new(admin::dir_from_env());
-  let record = admin::InviteRecord {
+  let record = db::InviteRecord {
     id: invite.i.clone(),
     label: invite.n.clone(),
     created_by: 0,
@@ -636,11 +821,9 @@ async fn mint_measure_invite(args: &[String]) -> ! {
     expires_at: invite.e,
     revoked: false,
   };
-  if let Err(error) = store.add_invite(record).await {
-    eprintln!(
-      "Warnung: die Einladung steht nicht in {}/invites.json: {error}",
-      store.dir().display()
-    );
+  if let Err(error) = db.add_invite(record).await {
+    eprintln!("Die Einladung konnte nicht gespeichert werden: {error}");
+    std::process::exit(1);
   }
   println!("Bezeichnung: {}", invite.n);
   println!("Läuft ab: {} (Unix-Sekunden)", invite.e);
@@ -664,13 +847,60 @@ async fn main() {
     )
     .init();
 
-  let store = admin::Store::new(admin::dir_from_env());
-  let auth = auth::Auth::from_env(Arc::new(store.clone()));
-  let admin = admin::Admin::from_env(auth.clone(), store);
+  // `SESSION_SECRET` and `INVITE_SECRET`: abort here when one is missing
+  // outside local development.
+  let (keys, warnings) = match Keys::from_env(fling_protocol::local_development()) {
+    Ok(result) => result,
+    Err(message) => {
+      eprintln!("{message}");
+      eprintln!(
+        "Set it in the deployment environment, or use \
+         PUBLIC_BASE_URL=http://localhost:8080 for local runs."
+      );
+      std::process::exit(1);
+    }
+  };
+  for warning in warnings {
+    tracing::warn!("{warning}");
+  }
+  let secrets = Arc::new(keys);
+  // The database is optional: the game, the smoke tests and local development
+  // do not need it. A configured but broken database is fatal — starting
+  // without storage would only hide the problem.
+  let db = match env::non_empty("DATABASE_URL") {
+    Some(url) => match db::Db::connect(&url).await {
+      Ok(db) => {
+        tracing::info!("storage: postgres");
+        Some(db)
+      }
+      Err(error) => {
+        eprintln!("Datenbank nicht nutzbar: {error}");
+        eprintln!(
+          "Ohne Datenbank läuft nur das Spiel (dann DATABASE_URL entfernen); \
+           /admin und die Mess-Uploads brauchen sie."
+        );
+        std::process::exit(1);
+      }
+    },
+    None => {
+      tracing::warn!(
+        "DATABASE_URL ist nicht gesetzt — /admin und Mess-Uploads antworten 503"
+      );
+      None
+    }
+  };
+  let accounts: Arc<dyn auth::Accounts> = match db.as_ref() {
+    Some(db) => Arc::new(db.clone()),
+    None => Arc::new(auth::NoAccounts),
+  };
+  let auth = auth::Auth::from_env(accounts, &secrets);
+  let admin = admin::Admin::from_env(auth.clone(), db.clone(), &secrets);
   let app = App {
-    measure: MeasureUpload::from_env(),
-    admin: Some(admin.clone()),
-    ..App::default()
+    games: Arc::default(),
+    controls: Arc::default(),
+    measure: MeasureUpload::from_env(&secrets),
+    secrets,
+    db,
   };
   tokio::spawn(clock_ticker(app.clone()));
 
@@ -681,6 +911,7 @@ async fn main() {
     .route("/api/health", get(health))
     .route("/api/games", post(create_game))
     .route("/api/games/{id}", get(get_game))
+    .route("/api/games/{id}/seats", post(claim_seat))
     // the only route that takes a (bounded) request body
     .route(
       "/api/measurements",
@@ -730,7 +961,7 @@ async fn main() {
 mod tests {
   use super::*;
   use fling_protocol::MeasureInvite;
-  use std::path::PathBuf;
+  use sqlx::PgPool;
 
   /* ---------------------------------------------------------------- *
    * measurement uploads
@@ -738,18 +969,46 @@ mod tests {
 
   const TEST_SECRET: &[u8] = b"test-secret";
 
-  /// An `App` that writes into its own temporary directory.
-  fn measure_app() -> (App, PathBuf) {
-    let dir = std::env::temp_dir().join(format!("arrow-chess-measure-{}", measure::random_hex(12)));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let app = App {
+  /// An `App` with keys from literals, no games, no uploads, no database.
+  fn test_app() -> App {
+    App {
+      games: Arc::default(),
+      controls: Arc::default(),
+      secrets: Arc::new(Keys::from_secrets(b"dev-session-secret", None)),
+      measure: None,
+      db: None,
+    }
+  }
+
+  /// The `"invite"` key, like the server derives it from `INVITE_SECRET`.
+  fn invite_key() -> Vec<u8> {
+    fling_protocol::derive_key(TEST_SECRET, "invite")
+  }
+
+  /// An `App` that accepts uploads; `db` is the test database (or `None` for
+  /// the not-configured case).
+  fn measure_app(db: Option<db::Db>) -> App {
+    App {
       measure: Some(MeasureUpload {
-        secret: TEST_SECRET.to_vec(),
-        dir: dir.clone(),
+        secret: invite_key(),
       }),
-      ..App::default()
-    };
-    (app, dir)
+      db,
+      ..test_app()
+    }
+  }
+
+  /// The invite row the upload route insists on: a token alone is not enough.
+  async fn store_invite(db: &db::Db, token: &str) {
+    db.add_invite(db::InviteRecord {
+      id: invite_id(token),
+      label: "Wurf-Test".to_string(),
+      created_by: 1,
+      created_at: now_secs(),
+      expires_at: now_secs() + 3600,
+      revoked: false,
+    })
+    .await
+    .expect("invite");
   }
 
   fn bearer(token: &str) -> HeaderMap {
@@ -762,11 +1021,16 @@ mod tests {
   }
 
   fn invite_token() -> String {
-    sign_invite(TEST_SECRET, &measure::new_invite("Wurf-Test", 30))
+    sign_invite(
+      &invite_key(),
+      &Invite::Measure(measure::new_invite("Wurf-Test", 30)),
+    )
   }
 
   fn invite_id(token: &str) -> String {
-    verify_invite(TEST_SECRET, token).expect("valid invite").i
+    verify_measure_invite(&invite_key(), token)
+      .expect("valid invite")
+      .i
   }
 
   /// The export the measure page produces, with `count` throw records.
@@ -790,79 +1054,333 @@ mod tests {
     serde_json::from_slice(&bytes).expect("json")
   }
 
+  /* ---------------------------------------------------------------- *
+   * identities and seats
+   * ---------------------------------------------------------------- */
+
+  /// A signed guest session for `sub`, accepted by `bearer_sub`.
+  fn identity_header(app: &App, sub: &str) -> HeaderMap {
+    let session = fling_protocol::Session {
+      k: fling_protocol::GUEST_KIND.to_string(),
+      sub: sub.to_string(),
+      login: None,
+      e: now_secs() + 600,
+    };
+    bearer(&fling_protocol::sign_session(app.secrets.session(), &session))
+  }
+
+  /// The header the matchmaker sends with its internal calls.
+  fn internal(sub: &App) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+      "x-internal-secret",
+      sub.secrets.internal_header().parse().expect("header"),
+    );
+    headers
+  }
+
+  fn seats_body(seat: Option<WireSeat>, sub: &str) -> Json<SeatClaim> {
+    Json(SeatClaim {
+      seat,
+      sub: sub.to_string(),
+      exact: false,
+    })
+  }
+
   #[tokio::test]
-  async fn upload_writes_one_file_with_upload_block() {
-    let (app, dir) = measure_app();
+  async fn the_creator_identity_gets_the_white_seat() {
+    let app = test_app();
+    let mut headers = internal(&app);
+    headers.extend(identity_header(&app, "g:creator"));
+    let response = create_game(State(app.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], json!("w"), "the creator plays white: {body}");
+    let id = body["id"].as_str().expect("game id").to_string();
+    let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
+    assert_eq!(game.seat_of("g:creator"), Some(Seat::W));
+  }
+
+  #[tokio::test]
+  async fn a_user_session_plays_on_its_sub() {
+    // the role hangs off `sub`; a logged-in person is a player like a guest
+    let app = test_app();
+    let mut headers = internal(&app);
+    headers.extend(bearer(&fling_protocol::sign_session(
+      app.secrets.session(),
+      &fling_protocol::user_session(4711, "chef"),
+    )));
+    let response = create_game(State(app.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], json!("w"));
+    let id = body["id"].as_str().expect("game id").to_string();
+    let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
+    assert_eq!(game.seat_of("gh:4711"), Some(Seat::W));
+  }
+
+  #[tokio::test]
+  async fn the_internal_header_is_required() {
+    let app = test_app();
+    // no header at all
+    let response = create_game(State(app.clone()), HeaderMap::new()).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    // the plain secret is not the derived value
+    let mut wrong = HeaderMap::new();
+    wrong.insert("x-internal-secret", "dev-session-secret".parse().unwrap());
+    let response = create_game(State(app.clone()), wrong).await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let created = json_body(create_game(State(app.clone()), internal(&app)).await).await;
+    let id = created["id"].as_str().expect("game id").to_string();
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id),
+      HeaderMap::new(),
+      seats_body(Some(WireSeat::B), "g:friend"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FORBIDDEN, "seats are internal too");
+  }
+
+  #[tokio::test]
+  async fn a_game_without_identity_has_no_seats() {
+    let app = test_app();
+    let response = create_game(State(app.clone()), internal(&app)).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], Value::Null);
+    let id = body["id"].as_str().expect("game id").to_string();
+    let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
+    assert_eq!(game.seat_of("g:creator"), None);
+  }
+
+  #[tokio::test]
+  async fn the_seat_endpoint_seats_a_guest_and_then_watches() {
+    let app = test_app();
+    let mut headers = internal(&app);
+    headers.extend(identity_header(&app, "g:creator"));
+    let created = json_body(create_game(State(app.clone()), headers).await).await;
+    let id = created["id"].as_str().expect("game id").to_string();
+
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id.clone()),
+      internal(&app),
+      seats_body(Some(WireSeat::B), "g:friend"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], json!("b"), "the friend gets the free seat");
+    assert_eq!(body["player"], json!(true));
+
+    // the creator asks again (reload, own invite link): its own seat
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id.clone()),
+      internal(&app),
+      seats_body(Some(WireSeat::B), "g:creator"),
+    )
+    .await;
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], json!("w"), "the same sub keeps its seat");
+
+    // a third guest watches
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id.clone()),
+      internal(&app),
+      seats_body(Some(WireSeat::B), "g:third"),
+    )
+    .await;
+    let body = json_body(response).await;
+    assert_eq!(body["seat"], Value::Null);
+    assert_eq!(body["player"], json!(false));
+  }
+
+  #[tokio::test]
+  async fn a_strict_claim_only_gives_the_named_seat() {
+    // a seat invitation names a seat; a taken seat means watching, never the
+    // other side of the board
+    let app = test_app();
+    let created = json_body(create_game(State(app.clone()), internal(&app)).await).await;
+    let id = created["id"].as_str().expect("game id").to_string();
+    let claim = |seat: Option<WireSeat>, sub: &str, exact: bool| {
+      let app = app.clone();
+      let id = id.clone();
+      let sub = sub.to_string();
+      async move {
+        json_body(
+          claim_seat(
+            State(app),
+            UrlPath(id),
+            internal(&test_app()),
+            Json(SeatClaim {
+              seat,
+              sub,
+              exact,
+            }),
+          )
+          .await,
+        )
+        .await
+      }
+    };
+    assert_eq!(claim(Some(WireSeat::W), "g:creator", true).await["seat"], json!("w"));
+    // without an exact seat: "own seat or nothing"
+    assert_eq!(claim(None, "g:stranger", true).await["seat"], Value::Null);
+    assert_eq!(claim(None, "g:creator", true).await["seat"], json!("w"));
+    // black with a B invitation works, a second sub with it does not — and it
+    // must not fall back to white either (white is taken here, but the rule is
+    // the same for a free one)
+    assert_eq!(claim(Some(WireSeat::B), "g:friend", true).await["seat"], json!("b"));
+    assert_eq!(claim(Some(WireSeat::B), "g:late", true).await["seat"], Value::Null);
+  }
+
+  #[tokio::test]
+  async fn the_seat_endpoint_rejects_an_unknown_game() {
+    let app = test_app();
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath("nosuchgame".to_string()),
+      internal(&app),
+      seats_body(Some(WireSeat::W), "g:friend"),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+  }
+
+  #[tokio::test]
+  async fn an_implausible_sub_is_rejected() {
+    let app = test_app();
+    let mut headers = internal(&app);
+    headers.extend(identity_header(&app, "g:creator"));
+    let created = json_body(create_game(State(app.clone()), headers).await).await;
+    let id = created["id"].as_str().expect("game id").to_string();
+    for sub in ["", "x", "g:mit leerzeichen", &"g:".repeat(40)] {
+      let response = claim_seat(
+        State(app.clone()),
+        UrlPath(id.clone()),
+        internal(&app),
+        seats_body(Some(WireSeat::B), sub),
+      )
+      .await;
+      assert_eq!(response.status(), StatusCode::BAD_REQUEST, "sub {sub:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn an_expired_session_creates_a_game_without_a_seat() {
+    let app = test_app();
+    let token = fling_protocol::sign_session(
+      app.secrets.session(),
+      &fling_protocol::Session {
+        k: fling_protocol::GUEST_KIND.to_string(),
+        sub: "g:creator".to_string(),
+        login: None,
+        e: now_secs() - 1,
+      },
+    );
+    let mut headers = internal(&app);
+    headers.extend(bearer(&token));
+    let response = create_game(State(app.clone()), headers).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(json_body(response).await["seat"], Value::Null);
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_stores_the_document_with_upload_block(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let app = measure_app(Some(db.clone()));
     let token = invite_token();
     let id = invite_id(&token);
-    let response =
-      upload_measurement(State(app), bearer(&token), export_body(2)).await;
+    store_invite(&db, &token).await;
+    let response = upload_measurement(State(app), bearer(&token), export_body(2)).await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
     let answer = json_body(response).await;
     assert_eq!(answer["ok"], json!(true));
-    let file = answer["file"].as_str().expect("file name").to_string();
-    assert!(
-      file.contains(&format!("-{id}-")),
-      "file name carries the invite id: {file}"
+    let number = answer["id"].as_i64().expect("numeric id");
+    assert_eq!(answer["file"], json!(format!("measurement-{number}.json")));
+
+    let stored: Value = serde_json::from_str(
+      &db
+        .measurement_body(number)
+        .await
+        .expect("read")
+        .expect("stored"),
+    )
+    .expect("json");
+    assert_eq!(stored["version"], json!(1));
+    assert_eq!(stored["name"], json!("Testperson"));
+    assert_eq!(stored["throws"].as_array().unwrap().len(), 2);
+    assert_eq!(stored["upload"]["invite"], json!(id));
+    assert_eq!(stored["upload"]["label"], json!("Wurf-Test"));
+    assert!(stored["upload"]["received"].as_u64().unwrap() > 0);
+
+    let rows = db.measurements().await.expect("list");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, number);
+    assert_eq!(rows[0].invite_id, id);
+    assert_eq!(rows[0].name.as_deref(), Some("Testperson"));
+    // the size is what was uploaded, not the re-formatted jsonb text
+    assert_eq!(rows[0].size_bytes, export_body(2).len() as i64);
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_without_token_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let response =
+      upload_measurement(State(measure_app(Some(db.clone()))), HeaderMap::new(), export_body(1))
+        .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(db.measurements().await.expect("list").is_empty());
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_with_foreign_token_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let foreign = sign_invite(
+      &fling_protocol::derive_key(b"other-secret", "invite"),
+      &Invite::Measure(measure::new_invite("Test", 30)),
     );
-    assert!(file.ends_with(".json"));
-
-    let written: Value =
-      serde_json::from_slice(&std::fs::read(dir.join(&file)).expect("file written"))
-        .expect("json on disk");
-    assert_eq!(written["version"], json!(1));
-    assert_eq!(written["name"], json!("Testperson"));
-    assert_eq!(written["throws"].as_array().unwrap().len(), 2);
-    assert_eq!(written["upload"]["invite"], json!(id));
-    assert_eq!(written["upload"]["label"], json!("Wurf-Test"));
-    assert!(written["upload"]["received"].as_u64().unwrap() > 0);
-    // exactly one file, no temporary leftovers
-    let names: Vec<String> = std::fs::read_dir(&dir)
-      .unwrap()
-      .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-      .collect();
-    assert_eq!(names, vec![file]);
-    std::fs::remove_dir_all(&dir).ok();
-  }
-
-  #[tokio::test]
-  async fn upload_without_token_is_rejected() {
-    let (app, dir) = measure_app();
-    let response = upload_measurement(State(app), HeaderMap::new(), export_body(1)).await;
+    let response = upload_measurement(
+      State(measure_app(Some(db.clone()))),
+      bearer(&foreign),
+      export_body(1),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    std::fs::remove_dir_all(&dir).ok();
+    assert!(db.measurements().await.expect("list").is_empty());
   }
 
-  #[tokio::test]
-  async fn upload_with_foreign_token_is_rejected() {
-    let (app, dir) = measure_app();
-    let foreign = sign_invite(b"other-secret", &measure::new_invite("Test", 30));
-    let response = upload_measurement(State(app), bearer(&foreign), export_body(1)).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    std::fs::remove_dir_all(&dir).ok();
-  }
-
-  #[tokio::test]
-  async fn upload_with_expired_invite_is_rejected() {
-    let (app, dir) = measure_app();
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_with_expired_invite_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
     let expired = sign_invite(
-      TEST_SECRET,
-      &MeasureInvite {
+      &invite_key(),
+      &Invite::Measure(MeasureInvite {
         e: now_secs() - 1,
         ..measure::new_invite("Test", 30)
-      },
+      }),
     );
-    let response = upload_measurement(State(app), bearer(&expired), export_body(1)).await;
+    let response = upload_measurement(
+      State(measure_app(Some(db.clone()))),
+      bearer(&expired),
+      export_body(1),
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    std::fs::remove_dir_all(&dir).ok();
+    assert!(db.measurements().await.expect("list").is_empty());
   }
 
-  #[tokio::test]
-  async fn upload_with_broken_body_is_rejected() {
-    let (app, dir) = measure_app();
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_with_broken_body_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let app = measure_app(Some(db.clone()));
     let token = invite_token();
+    store_invite(&db, &token).await;
     let cases = [
       Bytes::from_static(b"kein json"),
       Bytes::from_static(b"[]"),
@@ -883,79 +1401,85 @@ mod tests {
       let response = upload_measurement(State(app.clone()), bearer(&token), body).await;
       assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    std::fs::remove_dir_all(&dir).ok();
+    assert!(db.measurements().await.expect("list").is_empty());
+  }
+
+  /// `jsonb` cannot store a NUL character: that is a bad body, not a server
+  /// error, and the answer says nothing about the database.
+  #[sqlx::test(migrations = "./migrations")]
+  async fn a_body_jsonb_rejects_is_400_without_details(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let token = invite_token();
+    store_invite(&db, &token).await;
+    let body = Bytes::from_static(
+      br#"{"version":1,"name":"a\u0000b","throws":[{"id":"t1"}]}"#,
+    );
+    let response = upload_measurement(State(measure_app(Some(db.clone()))), bearer(&token), body).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let answer = json_body(response).await;
+    let text = answer.to_string();
+    assert!(!text.contains("jsonb"), "{text}");
+    assert!(!text.contains("ERROR"), "{text}");
+    assert!(db.measurements().await.expect("list").is_empty());
   }
 
   #[tokio::test]
   async fn upload_without_measure_secret_is_not_configured() {
-    let (_, dir) = measure_app();
-    let app = App::default();
+    // neither INVITE_SECRET nor a database: the secret is checked first
     let token = invite_token();
-    let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
+    let response = upload_measurement(State(test_app()), bearer(&token), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
-    std::fs::remove_dir_all(&dir).ok();
   }
 
+  /// Without `DATABASE_URL` uploads answer 503 «storage not configured» — even
+  /// a valid link cannot be taken.
   #[tokio::test]
-  async fn the_twenty_first_upload_is_rejected() {
-    let (app, dir) = measure_app();
+  async fn upload_without_a_database_is_not_configured() {
     let token = invite_token();
+    let response = upload_measurement(State(measure_app(None)), bearer(&token), export_body(1)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let answer = json_body(response).await;
+    assert_eq!(answer["error"], json!("storage not configured"));
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn the_twenty_first_upload_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let app = measure_app(Some(db.clone()));
+    let token = invite_token();
+    store_invite(&db, &token).await;
     for _ in 0..measure::MAX_UPLOADS {
       let response =
         upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
       assert_eq!(response.status(), StatusCode::CREATED);
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), measure::MAX_UPLOADS);
+    assert_eq!(db.measurements().await.expect("list").len(), measure::MAX_UPLOADS);
     let response = upload_measurement(State(app), bearer(&token), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), measure::MAX_UPLOADS);
-    std::fs::remove_dir_all(&dir).ok();
+    assert_eq!(db.measurements().await.expect("list").len(), measure::MAX_UPLOADS);
   }
 
-  #[tokio::test]
-  async fn upload_with_a_revoked_invite_is_rejected() {
-    let (mut app, dir) = measure_app();
-    let admin_dir = std::env::temp_dir().join(format!("arrow-chess-admin-{}", measure::random_hex(10)));
-    let store = admin::Store::new(admin_dir.clone());
-    app.admin = Some(admin::Admin::for_tests(
-      store.clone(),
-      "http://localhost:8080",
-      vec![],
-      None,
-    ));
-
+  #[sqlx::test(migrations = "./migrations")]
+  async fn upload_with_a_revoked_invite_is_rejected(pool: PgPool) {
+    let db = db::Db::from_pool(pool);
+    let app = measure_app(Some(db.clone()));
     let token = invite_token();
     let id = invite_id(&token);
-    store
-      .add_invite(admin::InviteRecord {
-        id: id.clone(),
-        label: "Wurf-Test".to_string(),
-        created_by: 1,
-        created_at: now_secs(),
-        expires_at: now_secs() + 3600,
-        revoked: false,
-      })
-      .await
-      .expect("invite");
-    // listed but not revoked: still accepted
-    let response =
-      upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
+    store_invite(&db, &token).await;
+    // stored but not revoked: accepted
+    let response = upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
     assert_eq!(response.status(), StatusCode::CREATED);
 
-    store.revoke_invite(&id).await.expect("revoke");
+    db.revoke_invite(&id).await.expect("revoke");
     let response = upload_measurement(State(app.clone()), bearer(&token), export_body(1)).await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(db.measurements().await.expect("list").len(), 1);
 
-    // an invite that is not in invites.json at all stays valid (CLI, old files)
+    // an invite that no admin and no command line ever stored is not accepted
     let unknown = invite_token();
     let response = upload_measurement(State(app), bearer(&unknown), export_body(1)).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-
-    std::fs::remove_dir_all(&dir).ok();
-    std::fs::remove_dir_all(&admin_dir).ok();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    assert_eq!(db.measurements().await.expect("list").len(), 1);
   }
 
   #[tokio::test]

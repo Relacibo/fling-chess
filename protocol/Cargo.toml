@@ -6,6 +6,9 @@ license = "AGPL-3.0-or-later"
 
 [dependencies]
 base64 = "0.22"
+# guest subjects must be unguessable: 16 bytes from the OS, not a clock based
+# xorshift like the other random ids in this workspace
+getrandom = "0.3"
 hmac = "0.12"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

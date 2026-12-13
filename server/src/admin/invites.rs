@@ -1,8 +1,9 @@
 //! "Einladungen": list, mint and revoke measurement invites.
 //!
-//! The token itself lives only in the link — `invites.json` keeps id, label and
+//! The token itself lives only in the link — the database keeps id, label and
 //! expiry, and the token is re-signed from those three values when the list is
-//! rendered. Revoking therefore only flips a flag, which the upload route reads.
+//! rendered. Revoking therefore only sets `revoked_at`, which the upload route
+//! reads inside its transaction.
 
 use std::collections::HashMap;
 
@@ -10,12 +11,12 @@ use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use fling_protocol::{now_secs, sign_invite, MeasureInvite, MEASURE_INVITE_KIND};
+use fling_protocol::{now_secs, sign_invite, Invite, MeasureInvite};
 use serde::Deserialize;
 
-use super::store::InviteRecord;
-use super::{fmt_time, render, Admin, Config};
+use super::{fmt_time, not_configured, render, storage_error, Admin, Config};
 use crate::auth::Session;
+use crate::db::InviteRecord;
 use crate::html::escape;
 use crate::measure;
 
@@ -46,7 +47,31 @@ async fn list(
   Extension(session): Extension<Session>,
   Query(query): Query<ListQuery>,
 ) -> Response {
-  list_page(&admin, admin.config(), &session, query.error.as_deref(), query.created.as_deref()).await
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
+  let records = match db.invites().await {
+    Ok(records) => records,
+    Err(error) => return storage_error(&error),
+  };
+  // the "Uploads" column: one count per invite, missing ids are zero
+  let uploads = match db.upload_counts().await {
+    Ok(counts) => counts,
+    Err(error) => {
+      tracing::warn!("cannot count measurements: {error}");
+      HashMap::new()
+    }
+  };
+  let logins = admin.login_map().await;
+  list_page(
+    admin.config(),
+    &session,
+    &records,
+    &logins,
+    &uploads,
+    query.error.as_deref(),
+    query.created.as_deref(),
+  )
 }
 
 async fn create(
@@ -54,6 +79,9 @@ async fn create(
   Extension(session): Extension<Session>,
   Form(form): Form<CreateForm>,
 ) -> Response {
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
   let config = admin.config();
   let label = form.label.trim();
   if label.is_empty() || label.chars().count() > 40 {
@@ -67,19 +95,19 @@ async fn create(
     },
   };
   // without the secret no token can be signed (and the list could not link it)
-  if config.measure_secret.is_none() {
+  if config.invite_key.is_none() {
     return Redirect::to("/admin/invites?error=measure").into_response();
   }
   let invite: MeasureInvite = measure::new_invite(label, days);
   let record = InviteRecord {
     id: invite.i.clone(),
     label: invite.n.clone(),
-    created_by: session.id,
+    created_by: session.github_id().unwrap_or(0),
     created_at: now_secs(),
     expires_at: invite.e,
     revoked: false,
   };
-  if let Err(error) = admin.store().add_invite(record).await {
+  if let Err(error) = db.add_invite(record).await {
     tracing::warn!("cannot store invite: {error}");
     return Redirect::to("/admin/invites?error=write").into_response();
   }
@@ -87,11 +115,11 @@ async fn create(
   Redirect::to(&format!("/admin/invites?created={}", invite.i)).into_response()
 }
 
-async fn revoke(
-  State(admin): State<Admin>,
-  UrlPath(id): UrlPath<String>,
-) -> Response {
-  match admin.store().revoke_invite(&id).await {
+async fn revoke(State(admin): State<Admin>, UrlPath(id): UrlPath<String>) -> Response {
+  let Some(db) = admin.storage() else {
+    return not_configured();
+  };
+  match db.revoke_invite(&id).await {
     Ok(true) => {
       tracing::info!("invite {id} revoked");
       Redirect::to("/admin/invites").into_response()
@@ -108,46 +136,37 @@ fn error_message(code: &str) -> &'static str {
   match code {
     "label" => "Die Bezeichnung muss zwischen 1 und 40 Zeichen lang sein.",
     "days" => "Die Gültigkeit muss zwischen 1 und 365 Tagen liegen.",
-    "measure" => "Ohne MEASURE_SECRET lassen sich keine Einladungen erzeugen.",
+    "measure" => "Ohne INVITE_SECRET lassen sich keine Einladungen erzeugen.",
     "write" => "Die Änderung konnte nicht gespeichert werden.",
     "unknown" => "Diese Einladung gibt es nicht (mehr).",
     _ => "Die Eingabe war ungültig.",
   }
 }
 
-/// The token of a record, re-signed with `MEASURE_SECRET`. Expired dates are
-/// re-signed too: the token does not change, only its expiry matters.
+/// The token of a record, re-signed with the `"invite"` key of
+/// `INVITE_SECRET`. Expired dates are re-signed too: the token does not change,
+/// only its expiry matters.
 fn token_of(config: &Config, record: &InviteRecord) -> Option<String> {
-  let secret = config.measure_secret.as_deref()?;
+  let secret = config.invite_key.as_deref()?;
   Some(sign_invite(
     secret,
-    &MeasureInvite {
-      k: MEASURE_INVITE_KIND.to_string(),
+    &Invite::Measure(MeasureInvite {
       n: record.label.clone(),
       i: record.id.clone(),
       e: record.expires_at,
-    },
+    }),
   ))
 }
 
-async fn list_page(
-  admin: &Admin,
+fn list_page(
   config: &Config,
   session: &Session,
+  records: &[InviteRecord],
+  logins: &HashMap<u64, String>,
+  uploads: &HashMap<String, i64>,
   error: Option<&str>,
   created: Option<&str>,
 ) -> Response {
-  let mut records = admin.store().invites().await;
-  records.sort_by(|a, b| b.created_at.cmp(&a.created_at));
-
-  // "erstellt von": the login behind the id, if the entry is still around
-  let logins: HashMap<u64, String> = admin
-    .store()
-    .admins()
-    .await
-    .into_iter()
-    .filter_map(|entry| Some((entry.github_id?, entry.login?)))
-    .collect();
   let now = now_secs();
 
   let mut html = String::new();
@@ -185,8 +204,8 @@ async fn list_page(
     "<table><thead><tr><th>Bezeichnung</th><th>Erstellt</th><th>Läuft ab</th>\
      <th class=\"num\">Uploads</th><th>Status</th><th>Link</th></tr></thead><tbody>",
   );
-  for record in &records {
-    let uploads = measure::uploads_for(&config.measure_dir, &record.id);
+  for record in records {
+    let count = uploads.get(&record.id).copied().unwrap_or(0);
     let (status, state) = if record.revoked {
       ("Zurückgezogen", "bad")
     } else if record.expires_at <= now {
@@ -221,7 +240,7 @@ async fn list_page(
       "<tr><td><strong>{label}</strong><div class=\"muted mono small\">#{id}</div>{revoke}</td>\
        <td class=\"nowrap\">{created_by}<div class=\"muted small\">{created}</div></td>\
        <td class=\"nowrap\">{expires}</td>\
-       <td class=\"num\">{uploads}</td>\
+       <td class=\"num\">{count}</td>\
        <td><span class=\"badge {state}\">{status}</span></td>\
        <td>{link}</td></tr>",
       label = escape(&record.label),
@@ -229,7 +248,7 @@ async fn list_page(
       created = escape(&fmt_time(record.created_at)),
       expires = escape(&fmt_time(record.expires_at)),
       revoke = revoke,
-      uploads = uploads,
+      count = count,
       state = state,
       status = status,
       link = link,
@@ -243,7 +262,7 @@ async fn list_page(
 /// Read-only link field plus a copy button (the only JavaScript on the page).
 fn link_block(config: &Config, record: &InviteRecord) -> String {
   let Some(token) = token_of(config, record) else {
-    return "<span class=\"muted\">MEASURE_SECRET fehlt</span>".to_string();
+    return "<span class=\"muted\">INVITE_SECRET fehlt</span>".to_string();
   };
   let link = measure::link(&config.link_base, &token);
   format!(

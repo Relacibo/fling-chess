@@ -2,11 +2,12 @@ import '../style.css';
 import { type Color } from '../chess/engine';
 import { config } from '../config';
 import { Board, type BoardLast, type RenderOverrides } from './board';
+import { identity } from './identity';
 import {
   Connection,
   createRoom,
   joinQueue,
-  wsBase,
+  joinRoom,
   type QueueHandle,
   type ServerSeat,
   type ServerState,
@@ -17,6 +18,8 @@ const COLOR_NAME: Record<Color, string> = { w: 'Weiß', b: 'Schwarz' };
 const params = new URLSearchParams(window.location.search);
 /** Challenge link of the room this tab created (empty when we joined a link). */
 let roomLink = '';
+/** Link for somebody who only wants to watch the room of this tab. */
+let spectatorLink = '';
 
 const gameEl = document.getElementById('game') as HTMLDivElement;
 const lobbyEl = document.getElementById('lobby') as HTMLElement;
@@ -27,6 +30,7 @@ const statusWrap = document.querySelector<HTMLDivElement>('.status')!;
 const seatEl = document.getElementById('seatText') as HTMLSpanElement;
 const errorEl = document.getElementById('errorText') as HTMLSpanElement;
 const shareEl = document.getElementById('share') as HTMLButtonElement;
+const shareSpectatorEl = document.getElementById('shareSpectator') as HTMLButtonElement;
 const lobbyButton = document.getElementById('lobbyButton') as HTMLButtonElement;
 const clockEls = {
   w: document.getElementById('clockW') as HTMLDivElement,
@@ -53,18 +57,12 @@ const forgetButton = document.getElementById('forgetButton') as HTMLButtonElemen
 
 const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
 /**
- * The seat ticket is kept in localStorage so a reload, a closed tab or a
- * network drop can come back to the same seat. It never goes into the address
- * bar; `fling:last` points at the newest game for the resume button.
- *
- * Stored per seat, not per game: opening your own invite link in the same
- * browser (to test it) must not overwrite your own ticket.
+ * The newest game this browser played. Only the id is stored: which seat you
+ * play is decided by the server from your guest identity, so there is no seat
+ * pass to keep, forge or expire in the address bar.
  */
-const TICKET_PREFIX = 'fling:ws:';
-const TICKET_LAST = 'fling:last';
-const TICKET_TAB = 'fling:tab';
-const TAB_ID_KEY = 'fling:tab-id';
-const ticketKey = (id: string, seat: 'w' | 'b'): string => `${TICKET_PREFIX}${id}:${seat}`;
+const LAST_GAME_KEY = 'arrowchess:last-game';
+const TAB_ID_KEY = 'arrowchess:tab-id';
 
 /** Stable id for this tab: the server lets the same tab replace its old socket. */
 function tabId(): string {
@@ -83,84 +81,17 @@ function tabId(): string {
   }
 }
 
-function withTabId(url: string): string {
-  const sid = tabId();
-  if (!sid) return url;
-  return `${url}${url.includes('?') ? '&' : '?'}sid=${encodeURIComponent(sid)}`;
-}
-
-interface TicketInfo {
-  seat: 'w' | 'b';
-  /** Expiry in milliseconds, from the signed payload. */
-  exp: number;
-}
-
-interface StoredGame {
-  game: string;
-  seat: 'w' | 'b';
-  url: string;
-  exp: number;
-}
-
-/** Reads `{s, e}` from the ticket payload (signature is not verified here). */
-function ticketInfo(ticket: string | null): TicketInfo | null {
-  if (!ticket) return null;
-  const payload = ticket.split('.')[0];
+function rememberGame(game: string): void {
   try {
-    const padded = payload.replace(/-/g, '+').replace(/_/g, '/');
-    const json = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
-    const parsed = JSON.parse(json) as { s?: string; e?: number };
-    if ((parsed.s !== 'w' && parsed.s !== 'b') || typeof parsed.e !== 'number') return null;
-    return { seat: parsed.s, exp: parsed.e * 1000 };
-  } catch {
-    return null;
-  }
-}
-
-function rememberGame(game: string, url: string): void {
-  const info = ticketInfo(new URL(url, location.href).searchParams.get('ticket'));
-  if (!info) return; // spectator: nothing to come back to
-  try {
-    localStorage.setItem(ticketKey(game, info.seat), url);
-    localStorage.setItem(TICKET_LAST, JSON.stringify({ game, seat: info.seat }));
-    // Which seat this tab watches: a reload must come back to that seat even
-    // when another tab of the same browser opened the invite link.
-    sessionStorage.setItem(TICKET_TAB, JSON.stringify({ game, seat: info.seat }));
+    localStorage.setItem(LAST_GAME_KEY, game);
   } catch {
     // private mode / blocked storage: reconnect still works within the tab
   }
 }
 
-/** The seat this tab had for `game` (survives a reload, not a new tab). */
-function tabSeatUrl(game: string): string | null {
+function storedGame(): string | null {
   try {
-    const raw = sessionStorage.getItem(TICKET_TAB);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as { game?: string; seat?: string };
-    if (parsed.game !== game || (parsed.seat !== 'w' && parsed.seat !== 'b')) return null;
-    const url = localStorage.getItem(ticketKey(game, parsed.seat));
-    const info = ticketInfo(url ? new URL(url, location.href).searchParams.get('ticket') : null);
-    if (!url || !info || info.exp <= Date.now()) return null;
-    return url;
-  } catch {
-    return null;
-  }
-}
-
-function storedGame(): StoredGame | null {
-  try {
-    // Prefer the seat this tab already knows; fall back to the newest game.
-    const candidates = [sessionStorage.getItem(TICKET_TAB), localStorage.getItem(TICKET_LAST)];
-    for (const raw of candidates) {
-      if (!raw) continue;
-      const parsed = JSON.parse(raw) as { game?: string; seat?: string };
-      if (!parsed.game || (parsed.seat !== 'w' && parsed.seat !== 'b')) continue;
-      const url = localStorage.getItem(ticketKey(parsed.game, parsed.seat));
-      const info = ticketInfo(url ? new URL(url, location.href).searchParams.get('ticket') : null);
-      if (!url || !info || info.exp <= Date.now()) continue;
-      return { game: parsed.game, seat: parsed.seat, url, exp: info.exp };
-    }
-    return null;
+    return localStorage.getItem(LAST_GAME_KEY);
   } catch {
     return null;
   }
@@ -168,12 +99,7 @@ function storedGame(): StoredGame | null {
 
 function forgetGame(): void {
   try {
-    const raw = localStorage.getItem(TICKET_LAST);
-    const parsed = raw ? (JSON.parse(raw) as { game?: string; seat?: string }) : null;
-    if (parsed?.game && (parsed.seat === 'w' || parsed.seat === 'b')) {
-      localStorage.removeItem(ticketKey(parsed.game, parsed.seat));
-    }
-    localStorage.removeItem(TICKET_LAST);
+    localStorage.removeItem(LAST_GAME_KEY);
   } catch {
     // nothing to clean up
   }
@@ -196,8 +122,6 @@ let errorTimer = 0;
 let queue: QueueHandle | null = null;
 /** Seat was refused because another live socket holds it: no reconnect. */
 let fatal = false;
-/** Websocket URL of the game this tab is looking at (carries the seat ticket). */
-let activeUrl = '';
 
 /* ------------------------------------------------------------------ *
  * lobby
@@ -223,10 +147,11 @@ function startChallenge(): void {
   void createRoom()
     .then((room) => {
       roomLink = room.link;
+      spectatorLink = room.spectatorLink;
       linkEl.value = room.link;
       linkRow.hidden = false;
       lobbyHint.textContent = 'Link teilen – du spielst Weiß.';
-      openGame(room.game, room.ws);
+      openGame(room.game);
     })
     .catch((error: unknown) => {
       lobbyHint.textContent = error instanceof Error ? error.message : 'Unbekannter Fehler';
@@ -238,7 +163,6 @@ function startQueue(): void {
   // Queueing means leaving the current game: free the seat and show the lobby.
   connection?.close();
   connection = null;
-  activeUrl = '';
   fatal = false;
   gameEl.hidden = true;
   afterGameEl.hidden = true;
@@ -254,7 +178,7 @@ function startQueue(): void {
     (match) => {
       if (queue !== handle) return;
       stopQueue();
-      openGame(match.game, match.ws);
+      openGame(match.game);
     },
     (message) => {
       if (queue !== handle) return;
@@ -271,10 +195,9 @@ function startQueue(): void {
   queue = handle;
 }
 
-function openGame(game: string, url: string): void {
-  activeUrl = url;
+function openGame(game: string): void {
   fatal = false;
-  rememberGame(game, url);
+  rememberGame(game);
   window.history.replaceState(null, '', `${location.pathname}?g=${game}`);
   lobbyEl.hidden = true;
   gameEl.hidden = false;
@@ -282,10 +205,11 @@ function openGame(game: string, url: string): void {
   linkRow.hidden = true;
   queueRow.hidden = true;
   shareEl.hidden = !roomLink;
+  shareSpectatorEl.hidden = !spectatorLink;
   document.title = `Arrow Chess – ${game}`;
 
   connection?.close();
-  connection = new Connection(withTabId(url), {
+  connection = new Connection(game, tabId(), {
     onWelcome,
     onState,
     onError: (message) => {
@@ -310,14 +234,34 @@ function openGame(game: string, url: string): void {
   connection.connect();
 }
 
+/**
+ * Opens a game from `?g=`, the invite link or "Fortsetzen".
+ *
+ * The matchmaker gives this identity the free seat of that game (idempotent:
+ * the seat it already holds comes back). If it cannot answer — no matchmaker,
+ * unknown game — the socket is still opened; the server then decides, and that
+ * is usually: spectator.
+ */
+async function openFromLink(game: string, invite?: string): Promise<void> {
+  let problem = '';
+  try {
+    const joined = await joinRoom(game, invite);
+    game = joined.game;
+  } catch (error) {
+    problem = error instanceof Error ? error.message : 'Beitritt fehlgeschlagen';
+  }
+  openGame(game);
+  if (problem) showError(problem);
+}
+
 function backToLobby(): void {
   connection?.close();
   connection = null;
-  activeUrl = '';
   stopQueue();
   state = null;
   seat = 'spec';
   roomLink = '';
+  spectatorLink = '';
   gameEl.hidden = true;
   afterGameEl.hidden = true;
   lobbyEl.hidden = false;
@@ -328,21 +272,21 @@ function backToLobby(): void {
   paintResume();
 }
 
-/** Offers the last game (if its ticket is still fresh) in the lobby. */
+/** Offers the last game (the server knows the seat) in the lobby. */
 function paintResume(): void {
-  const stored = storedGame();
-  resumeRow.hidden = !stored;
-  if (stored) resumeGameEl.textContent = stored.game;
+  const game = storedGame();
+  resumeRow.hidden = !game;
+  if (game) resumeGameEl.textContent = game;
 }
 
 resumeButton.addEventListener('click', () => {
-  const stored = storedGame();
-  if (!stored) {
+  const game = storedGame();
+  if (!game) {
     paintResume();
     return;
   }
   linkRow.hidden = true;
-  openGame(stored.game, stored.url);
+  void openFromLink(game);
 });
 
 forgetButton.addEventListener('click', () => {
@@ -372,6 +316,10 @@ openEl.addEventListener('click', () => {
 
 shareEl.addEventListener('click', () => {
   if (roomLink) void copyLink(roomLink);
+});
+
+shareSpectatorEl.addEventListener('click', () => {
+  if (spectatorLink) void copyLink(spectatorLink);
 });
 
 async function copyLink(text: string): Promise<void> {
@@ -445,11 +393,6 @@ function promotionOverrides(next: ServerState): RenderOverrides {
 }
 
 function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState): void {
-  if (nextSeat === 'spec' && activeUrl.includes('?ticket=')) {
-    forgetGame();
-    showError('Dein Sitz ist abgelaufen – bitte neues Spiel oder Link');
-    lobbyHint.textContent = 'Dein Sitz ist abgelaufen. Starte ein neues Spiel.';
-  }
   seat = nextSeat;
   myColor = nextSeat !== 'spec' ? nextState.colors[nextSeat] : null;
   seatEl.textContent =
@@ -558,6 +501,7 @@ function paintHud(): void {
   afterGameEl.hidden = state.status !== 'over';
   // no inviting into a finished game
   shareEl.hidden = !roomLink || state.status === 'over';
+  shareSpectatorEl.hidden = !spectatorLink || state.status === 'over';
   if (state.status === 'over') {
     const votes = state.rematch;
     const mine = seat === 'spec' ? false : votes[seat];
@@ -693,17 +637,28 @@ function showError(message: string): void {
  * boot
  * ------------------------------------------------------------------ */
 
-const initialGame = params.get('g');
-if (initialGame) {
-  const ticket = params.get('t');
-  // This tab's seat only: a bare ?g= link is a spectator view, the lobby
-  // offers the last game explicitly with "Fortsetzen".
-  const url = ticket
-    ? `${wsBase()}/ws/${encodeURIComponent(initialGame)}?ticket=${ticket}`
-    : (tabSeatUrl(initialGame) ?? `${wsBase()}/ws/${encodeURIComponent(initialGame)}`);
-  openGame(initialGame, url);
-} else {
+/**
+ * A guest identity per browser. Without it the lobby cannot create or join
+ * anything, so the buttons stay disabled and the hint says why.
+ */
+async function boot(): Promise<void> {
+  try {
+    await identity();
+  } catch (error) {
+    newGameEl.disabled = true;
+    quickGameEl.disabled = true;
+    lobbyHint.textContent =
+      error instanceof Error ? error.message : 'Gast-Token nicht erhältlich';
+  }
+  const initialGame = params.get('g');
+  if (initialGame) {
+    // the invitation from the link (`?i=`): it names the seat, if there is one
+    await openFromLink(initialGame, params.get('i') ?? undefined);
+    return;
+  }
   lobbyEl.hidden = false;
   gameEl.hidden = true;
   paintResume();
 }
+
+void boot();

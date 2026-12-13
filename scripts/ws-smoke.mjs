@@ -2,11 +2,14 @@
 /**
  * End-to-end smoke test for the multiplayer server.
  *
- *   node scripts/ws-smoke.mjs                 # uses/starts a server on :8099
+ *   node scripts/ws-smoke.mjs
  *   ARROW_CHESS_URL=http://127.0.0.1:8080 node scripts/ws-smoke.mjs
  *
  * Uses only Node's built-in fetch and WebSocket. Starts `cargo run` itself when
- * nothing answers on the port, and stops it again. Exits non-zero on failure.
+ * nothing answers on the port, and stops it again. The script signs guest
+ * sessions with `SESSION_SECRET`, exactly like the matchmaker does, and sends
+ * the `"internal"` key derived from it as `x-internal-secret`; the server
+ * decides from the `sub` who sits where. Exits non-zero on failure.
  */
 
 import { spawn, spawnSync } from 'node:child_process';
@@ -16,19 +19,34 @@ const PORT = Number(process.env.PORT ?? 8099);
 const BASE = process.env.ARROW_CHESS_URL ?? `http://127.0.0.1:${PORT}`;
 const WS_BASE = BASE.replace(/^http/, 'ws');
 const TIMEOUT = 8000;
-// The server signs seats; the script signs tickets with the same secret.
-const SECRET = process.env.TICKET_SECRET ?? 'smoke-secret';
+const SECRET = process.env.SESSION_SECRET ?? 'smoke-session-secret';
+const INVITE_SECRET = process.env.INVITE_SECRET ?? 'smoke-invite-secret';
 
-function ticket(game, seat) {
+/** `HMAC-SHA256(secret, purpose)` — the key derivation of the protocol crate. */
+const derive = (secret, purpose) => createHmac('sha256', secret).update(purpose).digest();
+
+/** What the matchmaker sends as `x-internal-secret`. */
+const INTERNAL = derive(SECRET, 'internal').toString('base64url');
+
+/**
+ * A guest session: `base64url({k,sub,e})` + `.` + `base64url(hmac)`.
+ *
+ * The `sub` is the only thing that identifies a player, so the seat it gets is
+ * the server's decision — the script cannot ask for one.
+ */
+function identity(sub) {
   const payload = Buffer.from(
-    JSON.stringify({ g: game, s: seat, e: Math.floor(Date.now() / 1000) + 600 }),
+    JSON.stringify({ k: 'guest', sub, e: Math.floor(Date.now() / 1000) + 600 }),
   ).toString('base64url');
-  const signature = createHmac('sha256', SECRET).update(payload).digest('base64url');
+  const signature = createHmac('sha256', derive(SECRET, 'session'))
+    .update(payload)
+    .digest('base64url');
   return `${payload}.${signature}`;
 }
 
-const connectSeat = (game, seat, sid) =>
-  connect(`/ws/${game}?ticket=${ticket(game, seat)}${sid ? `&sid=${sid}` : ''}`);
+const creator = { sub: 'g:smoke-creator', token: identity('g:smoke-creator') };
+const friend = { sub: 'g:smoke-friend', token: identity('g:smoke-friend') };
+const watcher = { sub: 'g:smoke-watcher', token: identity('g:smoke-watcher') };
 
 let failures = 0;
 
@@ -118,6 +136,32 @@ function connect(path) {
   });
 }
 
+/** Opens the game socket and sends the identity as the first frame. */
+async function connectGame(game, guest, sid) {
+  const query = sid ? `?sid=${encodeURIComponent(sid)}` : '';
+  const client = await connect(`/ws/${game}${query}`);
+  if (guest) client.send({ type: 'auth', token: guest.token });
+  return client;
+}
+
+async function createGame(guest) {
+  const headers = { 'x-internal-secret': INTERNAL };
+  if (guest) headers.Authorization = `Bearer ${guest.token}`;
+  const response = await fetch(`${BASE}/api/games`, { method: 'POST', headers });
+  check(response.status === 200, 'POST /api/games answers 200');
+  return response.json();
+}
+
+/** The matchmaker's internal call: `sub` gets `seat` (or the free one). */
+async function claimSeat(game, seat, sub, exact = false) {
+  const response = await fetch(`${BASE}/api/games/${game}/seats`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-internal-secret': INTERNAL },
+    body: JSON.stringify({ seat, sub, exact }),
+  });
+  return { status: response.status, body: await response.json() };
+}
+
 const byType = (type) => (message) => message.type === type;
 const stateWith = (predicate) => (message) => message.type === 'state' && predicate(message);
 
@@ -136,7 +180,12 @@ async function main() {
       process.exit(1);
     }
     spawned = spawn(`${root}target/debug/arrow-chess-server`, [], {
-      env: { ...process.env, PORT: String(PORT), TICKET_SECRET: SECRET },
+      env: {
+        ...process.env,
+        PORT: String(PORT),
+        SESSION_SECRET: SECRET,
+        INVITE_SECRET,
+      },
       stdio: ['ignore', 'ignore', 'inherit'],
     });
     if (!(await waitForServer(240_000))) {
@@ -147,19 +196,43 @@ async function main() {
   }
   console.log(`Server: ${BASE}`);
 
-  const created = await fetch(`${BASE}/api/games`, { method: 'POST' });
-  check(created.status === 200, 'POST /api/games answers 200');
-  const { id } = await created.json();
+  // ---- seats: the creator identity gets white, the matchmaker seats black ----
+  const created = await createGame(creator);
+  const { id } = created;
   check(typeof id === 'string' && id.length > 0, `game created (${id})`);
+  check(created.seat === 'w', 'the creator identity gets the white seat');
 
-  const white = await connectSeat(id, 'w');
+  const seated = await claimSeat(id, 'b', friend.sub);
+  check(
+    seated.status === 200 && seated.body.seat === 'b' && seated.body.player === true,
+    'the internal seat call seats the second guest on black',
+  );
+  const again = await claimSeat(id, 'b', creator.sub);
+  check(
+    again.body.seat === 'w',
+    `the same sub gets its own seat back (${JSON.stringify(again.body)})`,
+  );
+  // exact: a taken seat is not replaced by the free other one
+  const late = await claimSeat(id, 'b', watcher.sub, true);
+  check(late.body.seat === null, 'an exact claim of a taken seat is a spectator');
+  const nothing = await claimSeat(id, null, watcher.sub, true);
+  check(nothing.body.seat === null, 'an exact claim without a seat grants nothing');
+
+  const wrongHeader = await fetch(`${BASE}/api/games`, {
+    method: 'POST',
+    headers: { 'x-internal-secret': 'INTERNAL' },
+  });
+  check(wrongHeader.status === 403, 'the internal header is the derived key, not the secret');
+
+  const white = await connectGame(id, creator);
   const whiteWelcome = await white.next(byType('welcome'));
-  check(whiteWelcome.seat === 'w', 'the white ticket sits on white');
+  check(whiteWelcome.seat === 'w', 'the identity on seat W plays white');
   check(whiteWelcome.state.status === 'waiting', 'game waits for the second player');
+  check(!('sub' in whiteWelcome), 'the welcome never leaks an identity');
 
-  const black = await connectSeat(id, 'b');
+  const black = await connectGame(id, friend);
   const blackWelcome = await black.next(byType('welcome'));
-  check(blackWelcome.seat === 'b', 'the black ticket sits on black');
+  check(blackWelcome.seat === 'b', 'the identity on seat B plays black');
 
   const started = await white.next(stateWith((state) => state.status === 'playing'));
   check(started.clock.w === 60_000 && started.clock.b === 60_000, 'both clocks start at 60 s');
@@ -185,15 +258,27 @@ async function main() {
   check(snapshot.state.last.to === 36, 'the rejected throw did not change the last move');
 
   // spectators may watch but not play
-  const spectator = await connect(`/ws/${id}`);
+  const spectator = await connectGame(id, watcher);
   const spectatorWelcome = await spectator.next(byType('welcome'));
-  check(spectatorWelcome.seat === 'spec', 'a socket without a ticket is a spectator');
+  check(spectatorWelcome.seat === 'spec', 'a valid identity without a seat is a spectator');
   spectator.send({ type: 'drop', from: 12, to: 28 });
   const spectatorError = await spectator.next(byType('error'));
   check(
     spectatorError.message === 'Zuschauer können nicht ziehen',
     'spectator drop rejected',
   );
+  spectator.send({ type: 'barrier', x1: 4, y1: 5, x2: 5, y2: 5 });
+  const spectatorBarrier = await spectator.next(byType('error'));
+  check(
+    spectatorBarrier.message === 'Zuschauer können keine Barriere ziehen',
+    'spectator barrier rejected',
+  );
+
+  // without any auth frame the socket stays a spectator as well
+  const silent = await connect(`/ws/${id}`);
+  const silentWelcome = await silent.next(byType('welcome'));
+  check(silentWelcome.seat === 'spec', 'a socket without auth ends up as a spectator');
+  silent.close();
 
   // black answers with a precise drop: e7 (12) → e5 (28)
   black.send({ type: 'drop', from: 12, to: 28 });
@@ -217,24 +302,24 @@ async function main() {
   const d4 = await white.next(stateWith((state) => state.last !== null && state.last.from === 51));
   check(d4.turn === 'b', 'white can move after a miss');
 
-  // a live socket keeps its seat: a second one with the same ticket is refused
-  const conflict = await connectSeat(id, 'b');
+  // a live socket keeps its seat: a second socket with the same identity is refused
+  const conflict = await connectGame(id, friend);
   const refused = await conflict.next(byType('error'));
   check(refused.fatal === true, `a live seat refuses a second socket: ${refused.message}`);
   conflict.close();
 
-  // once the socket is gone, the ticket claims the seat again
+  // once the socket is gone, the identity claims the seat again
   black.close();
   await sleep(300);
-  const blackAgain = await connectSeat(id, 'b', 'tab-reload');
+  const blackAgain = await connectGame(id, friend, 'tab-reload');
   const againWelcome = await blackAgain.next(byType('welcome'));
-  check(againWelcome.seat === 'b', 'reconnecting with the same ticket keeps the seat');
+  check(againWelcome.seat === 'b', 'reconnecting with the same identity keeps the seat');
   blackAgain.send({ type: 'drop', from: 6, to: 21 });
   const moved = await blackAgain.next(stateWith((state) => state.last !== null && state.last.from === 6));
   check(moved.last.to === 21, 'the new socket plays the seat');
 
   // the same tab id may replace the live socket at once (a reload)
-  const reloaded = await connectSeat(id, 'b', 'tab-reload');
+  const reloaded = await connectGame(id, friend, 'tab-reload');
   const reloadWelcome = await reloaded.next(byType('welcome'));
   check(reloadWelcome.seat === 'b', 'the same tab id takes the seat over');
   blackAgain.send({ type: 'drop', from: 5, to: 21 });
@@ -246,11 +331,12 @@ async function main() {
   reloaded.close();
 
   // ---- barrier: the defender draws, the throw bounces off ----
-  const created2 = await fetch(`${BASE}/api/games`, { method: 'POST' });
-  const { id: barrierId } = await created2.json();
-  const white2 = await connectSeat(barrierId, 'w');
+  const created2 = await createGame(creator);
+  const barrierId = created2.id;
+  await claimSeat(barrierId, 'b', friend.sub);
+  const white2 = await connectGame(barrierId, creator);
   await white2.next(byType('welcome'));
-  const black2 = await connectSeat(barrierId, 'b');
+  const black2 = await connectGame(barrierId, friend);
   await black2.next(byType('welcome'));
   await white2.next(stateWith((state) => state.status === 'playing'));
 

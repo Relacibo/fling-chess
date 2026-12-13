@@ -1,9 +1,11 @@
 //! GitHub login for everybody: `/auth/github/login`, `/auth/github/callback`
 //! and `/auth/logout`.
 //!
-//! The session cookie only says **who** somebody is (GitHub id, login, expiry).
-//! What that person may do is decided by whoever asks — today the admin
-//! backend's `RequireAdmin`; a future player login can reuse the same session.
+//! A login produces the same [`Session`] type the matchmaker hands out to
+//! guests — `k: "user"`, `sub: "gh:<id>"`, the login for display, seven days.
+//! What somebody may do is decided by whoever asks: the admin backend maps the
+//! GitHub id behind `sub` to its rights list, the game server maps `sub` to a
+//! seat. Guests can therefore never reach the admin pages.
 //!
 //! Verified e-mail addresses are read once during the callback and handed to
 //! [`Accounts`], which binds an admin-list e-mail entry to the id. They are not
@@ -20,13 +22,8 @@ use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::Router;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine as _;
-use fling_protocol::now_secs;
-use hmac::{Hmac, Mac};
-use serde::de::DeserializeOwned;
+use fling_protocol::{now_secs, user_session, Keys};
 use serde::{Deserialize, Serialize};
-use sha2::Sha256;
 
 use crate::env;
 use crate::html::bare_page;
@@ -38,26 +35,21 @@ pub use self::github::{verified_emails, Answer, GitHub, GitHubEmail, GitHubUser}
 #[cfg(test)]
 pub use self::github::FakeGitHub;
 
-/// The session cookie: `id`, `login`, expiry — signed with `SESSION_SECRET`.
+/// The session cookie: a [`fling_protocol::Session`] signed with the
+/// `"session"` key. The same token shape is used for the game (header or first
+/// websocket message) — only the transport differs.
 pub const SESSION_COOKIE: &str = "fc_session";
 /// OAuth state, kept in a second cookie for the round trip.
 pub const STATE_COOKIE: &str = "fc_login_state";
-/// Seven days.
-pub const SESSION_TTL: u64 = 7 * 24 * 60 * 60;
+/// Seven days, like [`fling_protocol::USER_TTL_SECS`].
+pub const SESSION_TTL: u64 = fling_protocol::USER_TTL_SECS;
 /// Ten minutes to come back from GitHub.
 pub const STATE_TTL: u64 = 10 * 60;
 
 const AUTHORIZE_URL: &str = "https://github.com/login/oauth/authorize";
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Session {
-  /// GitHub id.
-  pub id: u64,
-  /// GitHub login, only for display.
-  pub login: String,
-  /// Expiry, unix seconds.
-  pub exp: u64,
-}
+/// The session type is shared with the matchmaker and the game server.
+pub use fling_protocol::Session;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct OauthState {
@@ -73,9 +65,9 @@ struct OauthState {
  * what the login hands to the rights side
  * ------------------------------------------------------------------ */
 
-/// The verified addresses of a login. Implemented by the admin store: an
-/// e-mail entry in `admins.json` gets the GitHub id bound to it, so the entry
-/// works without the address ever being stored in the session.
+/// The verified addresses of a login. Implemented by [`crate::db::Db`]: an
+/// e-mail entry in the admins table gets the GitHub id bound to it, so the
+/// entry works without the address ever being stored in the session.
 pub trait Accounts: Send + Sync {
   fn bind_emails(&self, id: u64, login: String, emails: Vec<String>) -> Answer<bool>;
 }
@@ -84,11 +76,13 @@ pub trait Accounts: Send + Sync {
  * configuration
  * ------------------------------------------------------------------ */
 
-/// `PUBLIC_BASE_URL`, the OAuth app and the session secret.
+/// `PUBLIC_BASE_URL`, the OAuth app and the derived keys.
 pub struct Config {
   pub client_id: String,
-  /// `SESSION_SECRET` as bytes: signs the session cookie and the OAuth state.
-  pub secret: Vec<u8>,
+  /// Derived from `SESSION_SECRET` with `"session"`: signs the session cookie.
+  pub session_key: Vec<u8>,
+  /// Derived from `SESSION_SECRET` with `"oauth-state"`.
+  pub oauth_state_key: Vec<u8>,
   /// `PUBLIC_BASE_URL` without a trailing slash; callback and CSRF come from it.
   pub base_url: String,
   pub github: Arc<dyn GitHub>,
@@ -107,10 +101,9 @@ impl Config {
     format!("{}/auth/github/callback", self.base_url)
   }
 
-  fn from_env(accounts: Arc<dyn Accounts>) -> Option<Config> {
+  fn from_env(accounts: Arc<dyn Accounts>, secrets: &Keys) -> Option<Config> {
     let client_id = env::non_empty("GITHUB_CLIENT_ID")?;
     let client_secret = env::non_empty("GITHUB_CLIENT_SECRET")?;
-    let secret = env::non_empty("SESSION_SECRET")?;
     let base_url = env::non_empty("PUBLIC_BASE_URL")
       .unwrap_or_else(|| format!("http://localhost:{}", port_from_env()))
       .trim_end_matches('/')
@@ -118,7 +111,8 @@ impl Config {
     Some(Config {
       github: Arc::new(github::HttpGitHub::new(&client_id, &client_secret)),
       client_id,
-      secret: secret.into_bytes(),
+      session_key: secrets.session().to_vec(),
+      oauth_state_key: secrets.oauth_state().to_vec(),
       base_url,
       accounts,
     })
@@ -132,16 +126,17 @@ fn port_from_env() -> u16 {
 }
 
 /// The login itself. Built once at start; unconfigured when one of
-/// `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `SESSION_SECRET` is missing —
-/// then every login route answers 503 and nothing can log in.
+/// `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` is missing — then every login
+/// route answers 503 and nothing can log in. `SESSION_SECRET` is guaranteed by
+/// [`crate::secrets`].
 #[derive(Clone)]
 pub struct Auth {
   config: Option<Arc<Config>>,
 }
 
 impl Auth {
-  pub fn from_env(accounts: Arc<dyn Accounts>) -> Auth {
-    let missing: Vec<&str> = ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET", "SESSION_SECRET"]
+  pub fn from_env(accounts: Arc<dyn Accounts>, secrets: &Keys) -> Auth {
+    let missing: Vec<&str> = ["GITHUB_CLIENT_ID", "GITHUB_CLIENT_SECRET"]
       .into_iter()
       .filter(|name| env::non_empty(name).is_none())
       .collect();
@@ -152,7 +147,8 @@ impl Auth {
       );
       return Auth { config: None };
     }
-    let config = Config::from_env(accounts).expect("all required values are present");
+    let config =
+      Config::from_env(accounts, secrets).expect("all required values are present");
     tracing::info!(
       "login: {}/auth/github/login → callback {}",
       config.base_url,
@@ -175,7 +171,7 @@ impl Auth {
   pub fn session(&self, headers: &HeaderMap) -> Option<Session> {
     let config = self.config.as_ref()?;
     let value = cookie(headers, SESSION_COOKIE)?;
-    verify_session(&config.secret, &value, now_secs())
+    fling_protocol::verify_session(&config.session_key, &value)
   }
 
   /// The signed cookie value for a session; the callback signs inline, the
@@ -185,7 +181,7 @@ impl Auth {
     self
       .config
       .as_ref()
-      .map(|config| sign_session(&config.secret, session))
+      .map(|config| fling_protocol::sign_session(&config.session_key, session))
   }
 
   #[cfg(test)]
@@ -199,10 +195,12 @@ impl Auth {
     github: Option<Arc<dyn GitHub>>,
     accounts: Option<Arc<dyn Accounts>>,
   ) -> Auth {
+    let secrets = Keys::from_secrets(b"session-secret", None);
     Auth {
       config: Some(Arc::new(Config {
         client_id: "client".to_string(),
-        secret: b"session-secret".to_vec(),
+        session_key: secrets.session().to_vec(),
+        oauth_state_key: secrets.oauth_state().to_vec(),
         base_url: base_url.to_string(),
         github: github.unwrap_or_else(|| Arc::new(FakeGitHub::default())),
         accounts: accounts.unwrap_or_else(|| Arc::new(NoAccounts)),
@@ -212,50 +210,11 @@ impl Auth {
 }
 
 /* ------------------------------------------------------------------ *
- * signing
+ * state
  * ------------------------------------------------------------------ */
 
-fn mac(secret: &[u8], payload: &[u8]) -> Hmac<Sha256> {
-  let mut mac = Hmac::<Sha256>::new_from_slice(secret).expect("hmac accepts any key length");
-  mac.update(payload);
-  mac
-}
-
-/// `base64url(payload).base64url(hmac)` — the same envelope as the tickets in
-/// `fling-protocol`, but a separate secret and separate payload types.
-fn sign_payload<T: Serialize>(secret: &[u8], value: &T) -> String {
-  let json = serde_json::to_vec(value).expect("login payload serialises");
-  let payload = URL_SAFE_NO_PAD.encode(json);
-  let signature = mac(secret, payload.as_bytes()).finalize().into_bytes();
-  format!("{payload}.{}", URL_SAFE_NO_PAD.encode(signature))
-}
-
-fn verify_payload<T: DeserializeOwned>(secret: &[u8], value: &str) -> Option<T> {
-  let (payload, signature) = value.split_once('.')?;
-  let signature = URL_SAFE_NO_PAD.decode(signature).ok()?;
-  mac(secret, payload.as_bytes())
-    .verify_slice(&signature)
-    .ok()?;
-  serde_json::from_slice(&URL_SAFE_NO_PAD.decode(payload).ok()?).ok()
-}
-
-/// Signs a session cookie. `exp` is part of the payload, so the browser cannot
-/// extend its own session by keeping the cookie.
-pub fn sign_session(secret: &[u8], session: &Session) -> String {
-  sign_payload(secret, session)
-}
-
-/// Verifies signature and expiry. `None` for anything malformed.
-pub fn verify_session(secret: &[u8], value: &str, now: u64) -> Option<Session> {
-  let session: Session = verify_payload(secret, value)?;
-  if session.exp <= now || session.login.is_empty() {
-    return None;
-  }
-  Some(session)
-}
-
 fn new_state(secret: &[u8], next: &str, now: u64) -> String {
-  sign_payload(
+  fling_protocol::sign_typed(
     secret,
     &OauthState {
       r: measure::random_hex(16),
@@ -277,7 +236,7 @@ fn verify_state(
   if cookie != query {
     return None;
   }
-  let state: OauthState = verify_payload(secret, query)?;
+  let state: OauthState = fling_protocol::verify_typed(secret, query)?;
   if state.e <= now || state.r.is_empty() {
     return None;
   }
@@ -388,7 +347,7 @@ async fn login(State(auth): State<Auth>, Query(query): Query<LoginQuery>) -> Res
     return not_configured();
   };
   let next = safe_next(query.next.as_deref());
-  let state = new_state(&config.secret, &next, now_secs());
+  let state = new_state(&config.oauth_state_key, &next, now_secs());
   let url = format!(
     "{AUTHORIZE_URL}?client_id={}&redirect_uri={}&scope={}&state={}",
     url_encode(&config.client_id),
@@ -427,7 +386,7 @@ async fn callback(
     return bad_request("Es fehlt der Anmelde-Status von GitHub.");
   };
   let cookie = cookie(&headers, STATE_COOKIE);
-  let Some(state) = verify_state(&config.secret, cookie.as_deref(), query_state, now) else {
+  let Some(state) = verify_state(&config.oauth_state_key, cookie.as_deref(), query_state, now) else {
     return bad_request("Der Anmeldeversuch ist abgelaufen oder gehört zu einem anderen Browser.");
   };
   if let Some(error) = query.error.as_deref() {
@@ -472,12 +431,8 @@ async fn callback(
   }
   tracing::info!("login: {} ({})", user.login, user.id);
 
-  let session = Session {
-    id: user.id,
-    login: user.login,
-    exp: now + SESSION_TTL,
-  };
-  let signed = sign_session(&config.secret, &session);
+  let session = user_session(user.id, &user.login);
+  let signed = fling_protocol::sign_session(&config.session_key, &session);
   let secure = config.secure_cookies();
   let mut response = Redirect::to(&safe_next(Some(&state.n))).into_response();
   response
@@ -559,7 +514,7 @@ pub fn not_configured() -> Response {
     Html(bare_page(
       "Anmeldung nicht eingerichtet",
       "<p>Für diese Installation ist kein Login konfiguriert \
-       (GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET und SESSION_SECRET fehlen).</p>",
+       (GITHUB_CLIENT_ID und GITHUB_CLIENT_SECRET fehlen).</p>",
     )),
   )
     .into_response()
@@ -607,11 +562,11 @@ fn upstream_error() -> Response {
  * tests
  * ------------------------------------------------------------------ */
 
-#[cfg(test)]
+/// No rights list at all: the server runs without `DATABASE_URL`, so a verified
+/// address binds nothing.
 #[derive(Default)]
 pub struct NoAccounts;
 
-#[cfg(test)]
 impl Accounts for NoAccounts {
   fn bind_emails(&self, _id: u64, _login: String, _emails: Vec<String>) -> Answer<bool> {
     Box::pin(async { Ok(false) })
@@ -621,15 +576,12 @@ impl Accounts for NoAccounts {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+  use base64::Engine as _;
 
-  const SECRET: &[u8] = b"session-secret";
-
-  fn session() -> Session {
-    Session {
-      id: 42,
-      login: "octocat".to_string(),
-      exp: now_secs() + 60,
-    }
+  /// The same keys `Auth::for_tests` uses.
+  fn secrets() -> Keys {
+    Keys::from_secrets(b"session-secret", None)
   }
 
   fn headers(pairs: &[(axum::http::HeaderName, &str)]) -> HeaderMap {
@@ -698,46 +650,19 @@ mod tests {
    * ---------------------------------------------------------------- */
 
   #[test]
-  fn session_roundtrip() {
-    let value = sign_session(SECRET, &session());
-    let parsed = verify_session(SECRET, &value, now_secs()).expect("valid session");
-    assert_eq!(parsed.id, 42);
-    assert_eq!(parsed.login, "octocat");
-  }
-
-  #[test]
-  fn session_with_another_secret_is_rejected() {
-    let value = sign_session(b"other", &session());
-    assert!(verify_session(SECRET, &value, now_secs()).is_none());
-  }
-
-  #[test]
-  fn expired_session_is_rejected() {
-    let value = sign_session(
-      SECRET,
-      &Session {
-        exp: now_secs() - 1,
-        ..session()
-      },
-    );
-    assert!(verify_session(SECRET, &value, now_secs()).is_none());
-  }
-
-  #[test]
-  fn tampered_session_is_rejected() {
-    let value = sign_session(SECRET, &session());
-    let (payload, signature) = value.split_once('.').expect("envelope");
-    // another id, same signature
-    let forged = Session {
-      id: 1,
-      ..session()
-    };
-    let forged_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap());
-    assert!(verify_session(SECRET, &format!("{forged_payload}.{signature}"), now_secs()).is_none());
-    // broken signature, no envelope, garbage
-    assert!(verify_session(SECRET, &format!("{payload}.x{signature}"), now_secs()).is_none());
-    assert!(verify_session(SECRET, payload, now_secs()).is_none());
-    assert!(verify_session(SECRET, "quatsch", now_secs()).is_none());
+  fn a_signed_user_session_is_read_from_the_cookie() {
+    let auth = Auth::for_tests("https://admin.test", None, None);
+    let value = auth
+      .signed_session(&user_session(4711, "chef"))
+      .expect("signed");
+    let request = headers(&[(COOKIE, &format!("{SESSION_COOKIE}={value}"))]);
+    let session = auth.session(&request).expect("session");
+    assert_eq!(session.github_id(), Some(4711));
+    assert_eq!(session.display_name(), "chef");
+    // another browser has no cookie, and a broken one is nothing at all
+    assert!(auth.session(&HeaderMap::new()).is_none());
+    let broken = headers(&[(COOKIE, &format!("{SESSION_COOKIE}=quatsch"))]);
+    assert!(auth.session(&broken).is_none());
   }
 
   #[test]
@@ -771,25 +696,29 @@ mod tests {
 
   #[test]
   fn state_must_match_the_cookie_and_be_fresh() {
+    let key = secrets().oauth_state().to_vec();
     let now = now_secs();
-    let state = new_state(SECRET, "/admin", now);
-    let parsed = verify_state(SECRET, Some(&state), &state, now).expect("valid state");
+    let state = new_state(&key, "/admin", now);
+    let parsed = verify_state(&key, Some(&state), &state, now).expect("valid state");
     assert_eq!(parsed.n, "/admin");
     // other cookie, other query, no cookie at all
-    let other = new_state(SECRET, "/", now);
-    assert!(verify_state(SECRET, Some(&state), &other, now).is_none());
-    assert!(verify_state(SECRET, None, &state, now).is_none());
-    assert!(verify_state(SECRET, Some(&state), "", now).is_none());
+    let other = new_state(&key, "/", now);
+    assert!(verify_state(&key, Some(&state), &other, now).is_none());
+    assert!(verify_state(&key, None, &state, now).is_none());
+    assert!(verify_state(&key, Some(&state), "", now).is_none());
     // foreign signature
     assert!(verify_state(b"other", Some(&state), &state, now).is_none());
     // expired
-    assert!(verify_state(SECRET, Some(&state), &state, now + STATE_TTL + 1).is_none());
+    assert!(verify_state(&key, Some(&state), &state, now + STATE_TTL + 1).is_none());
+    // a state signed with another purpose's key is nothing
+    assert!(verify_state(&secrets().session(), Some(&state), &state, now).is_none());
   }
 
   #[test]
   fn state_cannot_be_resigned_without_the_secret() {
+    let key = secrets().oauth_state().to_vec();
     let now = now_secs();
-    let state = new_state(SECRET, "/", now);
+    let state = new_state(&key, "/", now);
     let (_, signature) = state.split_once('.').unwrap();
     let forged = OauthState {
       r: measure::random_hex(16),
@@ -798,7 +727,7 @@ mod tests {
     };
     let forged_payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged).unwrap());
     let forged = format!("{forged_payload}.{signature}");
-    assert!(verify_state(SECRET, Some(&forged), &forged, now).is_none());
+    assert!(verify_state(&key, Some(&forged), &forged, now).is_none());
   }
 
   /* ---------------------------------------------------------------- *
@@ -930,9 +859,11 @@ mod tests {
     assert!(session_cookie.contains("SameSite=Lax"));
     assert!(!session_cookie.contains("chef@example.org"));
     let value = session_cookie.split(';').next().unwrap().split_once('=').unwrap().1;
-    let session = verify_session(SECRET, value, now_secs()).expect("signed session");
-    assert_eq!(session.id, 7);
-    assert_eq!(session.login, "chef");
+    let session =
+      fling_protocol::verify_session(secrets().session(), value).expect("signed session");
+    assert_eq!(session.github_id(), Some(7));
+    assert_eq!(session.login.as_deref(), Some("chef"));
+    assert_eq!(session.k, fling_protocol::USER_KIND);
     // and the state cookie is gone
     assert!(
       cookies
@@ -969,7 +900,7 @@ mod tests {
         state: Some(state.clone()),
         error: None,
       }),
-      state_headers(&new_state(SECRET, "/", now_secs())),
+      state_headers(&new_state(&secrets().oauth_state().to_vec(), "/", now_secs())),
     )
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
