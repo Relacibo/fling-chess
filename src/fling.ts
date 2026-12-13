@@ -179,6 +179,8 @@ export class Flight {
   vy: number;
   /** Simulated time in milliseconds. */
   elapsed = 0;
+  /** True when the last step bounced off a barrier (used to reveal it). */
+  hitBarrier = false;
   outcome: FlightOutcome | null = null;
 
   constructor(options: FlightOptions) {
@@ -203,6 +205,7 @@ export class Flight {
   step(dt: number): FlightOutcome | null {
     if (this.outcome) return this.outcome;
 
+    this.hitBarrier = false;
     const frame = Math.min(FLING_MAX_FRAME, Math.max(0, dt));
     this.elapsed += frame * 1000;
     const deceleration = decelerationOf(this.friction);
@@ -252,6 +255,7 @@ export class Flight {
       ) {
         this.x = previousX;
         this.y = previousY;
+        this.hitBarrier = true;
         this.vx = -this.vx;
         this.vy = -this.vy;
         this.x += this.vx * 0.000001;

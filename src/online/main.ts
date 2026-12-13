@@ -182,6 +182,8 @@ function forgetGame(): void {
 let seat: ServerSeat = 'spec';
 /** Colour of this tab's seat; a rematch swaps it. */
 let myColor: Color | null = null;
+/** The thrower learns about the barrier only when he throws. */
+let barrierRevealed = false;
 let state: ServerState | null = null;
 let receivedAt = performance.now();
 /** `last.ts` of the throw that has already been animated. */
@@ -412,6 +414,12 @@ const board = new Board(boardEl, {
   onBarrier: (barrier) => {
     if (!connection?.barrier(barrier)) showError('Keine Verbindung zum Server');
   },
+  // the thrower only learns about the barrier when his throw hits it
+  onBarrierHit: () => {
+    if (barrierRevealed) return;
+    barrierRevealed = true;
+    board.setBarrierVisible(true);
+  },
 }, {
   showHints: config.showMoveHints,
   // Mode: factor 1, max swipe 0.5 fields, friction 0.1, no trajectory preview.
@@ -449,12 +457,20 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
   if (nextState.last) shownTs = nextState.last.ts;
   board.setFlipped(myColor === 'b');
   gameEl.classList.toggle('is-black', myColor === 'b');
-  board.setBarriers(nextState.barrier ? [nextState.barrier] : []);
+  barrierRevealed = false;
+  paintBarriers(nextState);
   state = nextState;
   receivedAt = performance.now();
   board.setPosition(nextState.fen, nextState.last, promotionOverrides(nextState));
   paintHud();
   startClock();
+}
+
+/** Draws the barrier; the player on move sees it only after his own throw. */
+function paintBarriers(next: ServerState): void {
+  board.setBarriers(next.barrier ? [next.barrier] : []);
+  const mine = myColor !== null && next.turn === myColor;
+  board.setBarrierVisible(next.barrier !== null && (!mine || barrierRevealed));
 }
 
 function onState(next: ServerState): void {
@@ -484,7 +500,9 @@ function applyState(next: ServerState): void {
   myColor = seat !== 'spec' ? next.colors[seat] : null;
   board.setFlipped(myColor === 'b');
   gameEl.classList.toggle('is-black', myColor === 'b');
-  board.setBarriers(next.barrier ? [next.barrier] : []);
+  // a new turn of mine starts with the barrier hidden again
+  if (next.turn !== myColor) barrierRevealed = false;
+  paintBarriers(next);
 
   // The pawn on its way to promotion is still on `from` in the FEN: keep it
   // drawn on the target square until the piece is picked.

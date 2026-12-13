@@ -1163,6 +1163,15 @@ html.online .clocks .clock-name {
   stroke-linecap: round;
 }
 
+/* A barrier stays hidden from the thrower until he throws. */
+.overlay .barriers {
+  transition: opacity 90ms linear;
+}
+
+.overlay .barriers.is-hidden {
+  opacity: 0;
+}
+
 .overlay .barrier-preview {
   stroke: #ffcf5c;
   stroke-width: 0.06;

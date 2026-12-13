@@ -114,6 +114,9 @@ pub struct Inner {
   result: Option<String>,
   clocks: [i64; 2],
   turn_started: Option<Instant>,
+  /// When this turn began (not reset by `settle_clock`): the time a thrower
+  /// may get back for the flight.
+  turn_began: Option<Instant>,
   last: Option<Last>,
   promotion: Option<Pending>,
   /// Both sides must agree before the game restarts.
@@ -167,6 +170,7 @@ impl Game {
         result: None,
         clocks: [CLOCK_MS, CLOCK_MS],
         turn_started: None,
+        turn_began: None,
         last: None,
         promotion: None,
         rematch: [false, false],
@@ -239,6 +243,7 @@ impl Game {
           if inner.status == Status::Waiting && inner.joined[0] && inner.joined[1] {
             inner.status = Status::Playing;
             inner.turn_started = Some(Instant::now());
+            inner.turn_began = inner.turn_started;
           }
           if index == 0 {
             Seat::W
@@ -434,9 +439,9 @@ impl Inner {
   }
 
   fn vote_rematch(&mut self, connection: u64, seat: Seat) -> Result<(), String> {
-    let Some(color) = self.color_of(seat) else {
+    if self.color_of(seat).is_none() {
       return Err("Zuschauer können keine Revanche fordern".to_string());
-    };
+    }
     let index = seat_index(seat);
     if self.seats[index] != Some(connection) {
       return Err("Dieser Sitz ist woanders verbunden".to_string());
@@ -460,6 +465,7 @@ impl Inner {
     self.result = None;
     self.clocks = [CLOCK_MS, CLOCK_MS];
     self.turn_started = Some(Instant::now());
+    self.turn_began = self.turn_started;
     self.last = None;
     self.promotion = None;
     self.rematch = [false, false];
@@ -467,12 +473,13 @@ impl Inner {
   }
 
   /// Subtracts the time since the last message from the side to move.
-  fn settle_clock(&mut self) {
+  /// Charges the running clock to the side to move; returns the charged ms.
+  fn settle_clock(&mut self) -> i64 {
     if self.status != Status::Playing {
-      return;
+      return 0;
     }
     let Some(started) = self.turn_started else {
-      return;
+      return 0;
     };
     let now = Instant::now();
     let elapsed = now.duration_since(started).as_millis() as i64;
@@ -483,6 +490,7 @@ impl Inner {
       self.status = Status::Over;
       self.result = Some(if index == 0 { "0-1".to_string() } else { "1-0".to_string() });
     }
+    elapsed
   }
 
   /// Bookkeeping after a successful move: clock, king capture, next turn.
@@ -491,6 +499,7 @@ impl Inner {
   /// the side to move is the one whose king may have been captured.
   fn finish_move(&mut self) {
     self.turn_started = Some(Instant::now());
+    self.turn_began = self.turn_started;
     self.promotion = None;
     self.barrier = None;
     if self.chess.king_square(self.chess.turn).is_none() {
@@ -530,7 +539,8 @@ fn throw_into(
   if Some(piece.color) != inner.color_of(seat) {
     return Err("Das ist nicht deine Figur".to_string());
   }
-  inner.settle_clock();
+  let began = inner.turn_began;
+  let used = inner.settle_clock();
   if inner.status != Status::Playing {
     return Err("Die Partie läuft nicht".to_string());
   }
@@ -541,9 +551,15 @@ fn throw_into(
   }
 
   let barrier = inner.barrier.map(|b| [b.x1, b.y1, b.x2, b.y2]);
-  let (_, to) = fling::resolve(&inner.chess, from, vx, vy, FRICTION, barrier);
+  let (_, to, flight_ms) = fling::resolve(&inner.chess, from, vx, vy, FRICTION, barrier);
   match to {
     Some(to) => {
+      // the flight is only the animation of a move: credit its simulated time
+      // back to the thrower, but never more than he spent on this turn
+      let spent = began.map(|it| it.elapsed().as_millis() as i64).unwrap_or(used);
+      let refund = flight_ms.min(spent.max(0) as f64).round() as i64;
+      let index = seat_index(seat);
+      inner.clocks[index] = inner.clocks[index] + refund;
       let promotes = inner
         .chess
         .find_capture_move(from, to)
@@ -698,6 +714,13 @@ impl std::fmt::Debug for Game {
 #[cfg(test)]
 mod tests {
   use super::*;
+  use std::time::Duration;
+
+  /// Pretends the current turn already took `ms` milliseconds.
+  fn spend(inner: &mut Inner, ms: u64) {
+    inner.turn_started = Some(Instant::now() - Duration::from_millis(ms));
+    inner.turn_began = inner.turn_started;
+  }
 
   fn game_with_two_players() -> Game {
     let game = Game::new("test".to_string());
@@ -714,6 +737,48 @@ mod tests {
     assert_eq!(state.status, Status::Playing);
     assert_eq!(state.turn, "w");
     assert_eq!(state.clock.w, CLOCK_MS);
+  }
+
+  #[test]
+  fn a_successful_throw_credits_the_flight_time_back() {
+    let game = game_with_two_players();
+    {
+      let mut inner = game.lock();
+      spend(&mut inner, 1000);
+    }
+    game.throw(1, Seat::W, 52, 0.0, -9.88).expect("throw accepted");
+    let state = game.state();
+    assert_eq!(state.turn, "b");
+    // one second used, the ~405 ms flight of e2-e4 is credited back
+    let used = CLOCK_MS - state.clock.w;
+    assert!((500..=700).contains(&used), "charged {used} ms");
+  }
+
+  #[test]
+  fn a_missed_throw_is_not_credited() {
+    let game = game_with_two_players();
+    {
+      let mut inner = game.lock();
+      spend(&mut inner, 1000);
+    }
+    // a1 straight up flies past everything and lands nowhere
+    game.throw(1, Seat::W, 56, 0.0, -16.0).expect("throw accepted");
+    let state = game.state();
+    assert_eq!(state.turn, "w", "the turn stays");
+    assert_eq!(state.last.as_ref().unwrap().to, None);
+    let used = CLOCK_MS - state.clock.w;
+    assert!((900..=1150).contains(&used), "charged {used} ms");
+  }
+
+  #[test]
+  fn the_credit_never_exceeds_the_time_spent() {
+    let game = game_with_two_players();
+    // thrown immediately: nothing to credit, the clock stays at its start
+    game.throw(1, Seat::W, 52, 0.0, -9.88).expect("throw accepted");
+    let state = game.state();
+    assert_eq!(state.turn, "b");
+    assert!(state.clock.w <= CLOCK_MS, "clock grew to {}", state.clock.w);
+    assert!(state.clock.w > CLOCK_MS - 100);
   }
 
   #[test]

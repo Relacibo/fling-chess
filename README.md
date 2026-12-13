@@ -295,12 +295,18 @@ dieselbe Bahn rechnen:
   Ruhe (zu kurz, zu weit, an einer Wand), rutscht die Figur zurück und du darfst
   erneut werfen — nur die eigene Uhr läuft weiter. So bestraft ein schlechter
   Wurf nicht zusätzlich mit Zugverlust.
+- **Der Flug kostet keine Zeit.** Ein erfolgreicher Wurf bekommt die simulierte
+  Flugdauer wieder auf die Uhr gutgeschrieben (maximal die Zeit, die der Zug
+  bis dahin schon gedauert hat). Nur die Bedenkzeit zählt, nicht die Animation.
+  Ein Fehlwurf wird nicht gutgeschrieben.
 - **Barriere (Verteidigung).** Wer **nicht** am Zug ist, darf während des
   gegnerischen Zuges per Drag eine Barriere ziehen: entweder eine Kante
   zwischen zwei Ecken eines Feldes (horizontal/vertikal) oder eine Diagonale
-  zwischen zwei diagonal benachbarten Feldmittelpunkten. Sie erscheint beim
-  Gegner erst beim Loslassen. Ein Wurf prallt daran ab, ohne Geschwindigkeit zu
-  verlieren (der Geschwindigkeitsvektor wird negiert). Pro gegnerischem Zug
+  zwischen zwei diagonal benachbarten Feldmittelpunkten. Der Werfer sieht sie
+  erst in dem Moment, in dem sein Wurf sie trifft — bis dahin ist sie auf
+  seinem Brett unsichtbar (nur der Verteidiger sieht sie sofort). Ein Wurf
+  prallt daran ab, ohne Geschwindigkeit zu verlieren (der
+  Geschwindigkeitsvektor wird negiert). Pro gegnerischem Zug
   gibt es eine Barriere; neu ziehen ersetzt sie. Sie verschwindet, sobald der
   Zug ausgeführt ist — auch wenn der Wurf danebengeht (dann wird der Wurf
   zurückgesetzt und der Verteidiger darf sie für den nächsten Versuch neu

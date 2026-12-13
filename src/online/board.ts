@@ -77,6 +77,8 @@ export interface BoardHooks {
   canDrawBarrier?(): boolean;
   /** A barrier was drawn and released. */
   onBarrier?(barrier: BarrierLine): void;
+  /** A flight just bounced off a barrier: reveal it to the thrower. */
+  onBarrierHit?(): void;
 }
 
 interface Selection {
@@ -136,6 +138,8 @@ export class Board {
   private barriersEl: SVGGElement;
   private barrierPreviewEl: SVGLineElement;
   private barriers: readonly BarrierLine[] = [];
+  /** The thrower only sees a barrier once he has thrown: hidden while aiming. */
+  private barriersVisible = true;
   private barrierDrag: { pointerId: number; sx: number; sy: number; ex: number; ey: number } | null =
     null;
   private flingDeadlineMs: number;
@@ -257,6 +261,7 @@ export class Board {
   setBarriers(barriers: readonly BarrierLine[]): void {
     this.barriers = barriers;
     this.barriersEl.replaceChildren();
+    this.barriersEl.classList.toggle('is-hidden', !this.barriersVisible);
     for (const barrier of barriers) {
       const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
       line.setAttribute('class', 'barrier');
@@ -266,6 +271,12 @@ export class Board {
       line.setAttribute('y2', String(barrier.y2));
       this.barriersEl.append(line);
     }
+  }
+
+  /** Shows or hides the barrier lines without changing the physics. */
+  setBarrierVisible(visible: boolean): void {
+    this.barriersVisible = visible;
+    this.barriersEl.classList.toggle('is-hidden', !visible);
   }
 
   private updateBarrierPreview(): void {
@@ -418,6 +429,7 @@ export class Board {
       const dt = Math.min(0.05, Math.max(0, (now - flying.lastT) / 1000));
       flying.lastT = now;
       const outcome = flying.flight.step(dt);
+      if (flying.flight.hitBarrier) this.hooks.onBarrierHit?.();
       if (!outcome) {
         this.positionAt(el, flying.flight.x, flying.flight.y);
         flying.raf = requestAnimationFrame(tick);

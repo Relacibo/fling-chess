@@ -276,13 +276,18 @@ pub fn segments_cross(
 
 /// Runs a throw to its end with the fixed 1/60 s timestep (server + tests).
 pub fn simulate(options: FlightOptions<'_>) -> FlightOutcome {
+  simulate_timed(options).0
+}
+
+/// Like `simulate`, but also returns the simulated flight time in milliseconds.
+pub fn simulate_timed(options: FlightOptions<'_>) -> (FlightOutcome, f64) {
   let mut flight = Flight::new(options);
   for _ in 0..1000 {
     if let Some(outcome) = flight.step(SIMULATION_FRAME) {
-      return outcome;
+      return (outcome, flight.elapsed);
     }
   }
-  FlightOutcome::Miss
+  (FlightOutcome::Miss, flight.elapsed)
 }
 
 /// Resolves a throw for a position: the returned square is a legal destination.
@@ -293,15 +298,15 @@ pub fn resolve(
   vy: f64,
   friction: f64,
   barrier: Option<[f64; 4]>,
-) -> (FlightOutcome, Option<usize>) {
+) -> (FlightOutcome, Option<usize>, f64) {
   let barriers: Vec<[f64; 4]> = barrier.into_iter().collect();
   let targets = game.capture_targets(from);
   let occupants = occupants_of(game);
   let mover = match game.squares.get(from).and_then(|square| *square) {
     Some(piece) if piece.color == game.turn => piece.color,
-    _ => return (FlightOutcome::Miss, None),
+    _ => return (FlightOutcome::Miss, None, 0.0),
   };
-  let outcome = simulate(FlightOptions {
+  let (outcome, flight_ms) = simulate_timed(FlightOptions {
     from,
     vx,
     vy,
@@ -314,9 +319,9 @@ pub fn resolve(
   let to = finish_outcome_into_move(game, from, outcome);
   // A "move" outcome must always be a legal move; if it is not, treat it as a miss.
   if matches!(outcome, FlightOutcome::Move { .. }) && to.is_none() {
-    return (FlightOutcome::Miss, None);
+    return (FlightOutcome::Miss, None, flight_ms);
   }
-  (outcome, to)
+  (outcome, to, flight_ms)
 }
 
 /// Applies a resolved throw (promotion resolves to a queen).
