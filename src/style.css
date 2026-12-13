@@ -563,6 +563,17 @@ button:active {
   display: none;
 }
 
+.lobby-links {
+  display: flex;
+  gap: 1rem;
+  margin: 0;
+  font-size: 0.8rem;
+}
+
+.lobby-links a {
+  color: var(--muted);
+}
+
 .lobby-modes {
   display: flex;
   flex-wrap: wrap;

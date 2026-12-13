@@ -208,15 +208,15 @@ Ein Client kann also kein Zielfeld fälschen.
 cd server && cargo run
 
 # Terminal 2 – Vite mit Proxy für /api und /ws
-npm run dev            # http://localhost:5173/online.html
+npm run dev            # http://localhost:5173/ (Spiel), /prototype.html, /sandbox/
 ```
 
 **Produktion**:
 
 ```bash
-npm run build          # schreibt dist/ (index.html + online.html)
+npm run build          # schreibt dist/ (Spiel, Prototyp, Sandkasten)
 cd server && cargo run --release
-# → http://localhost:8080/  (Einzelspieler) und /online.html (zu zweit)
+# → http://localhost:8080/  (Spiel), /prototype.html, /sandbox/
 ```
 
 Der Server liefert `dist/` selbst aus, sobald der Ordner existiert (gesucht wird
@@ -236,7 +236,8 @@ ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
 
 ### Spielen
 
-`/online.html` ohne Parameter zeigt die Lobby mit zwei Wegen ins Spiel:
+`/` (Startseite) zeigt die Lobby mit zwei Wegen ins Spiel; `/prototype.html`
+ist der alte Einzelspieler-Prototyp, `/sandbox/` der Sandkasten:
 
 - **Gegner einladen:** `POST /api/rooms` beim Matchmaker legt eine Partie an,
   du bekommst den **weißen** Sitz und einen Link, der den **schwarzen** Sitz
@@ -336,7 +337,7 @@ Matchmaker (eigener Prozess, öffentlich unter `/api` und `/queue`):
 
 ```
 POST /api/rooms   → {"game":"...","seat":"w","ws":"wss://…/ws/<id>?ticket=…",
-                     "link":"https://…/online.html?g=<id>&t=<schwarzes Ticket>"}
+                     "link":"https://…/?g=<id>&t=<schwarzes Ticket>"}
 GET  /api/health  → {"ok":true,"queued":<n>}
 WS   /queue       → {"type":"matched","game":"…","seat":"w"|"b","ws":"wss://…"}
                     {"type":"error","message":"…"}
@@ -384,7 +385,8 @@ offenlegen.
 
 ## Deployment
 
-- **Frontend (GitHub Pages):** <https://relacibo.github.io/fling-chess/> —
+- **Frontend (GitHub Pages):** <https://relacibo.github.io/fling-chess/> (Spiel)
+  und `/sandbox/`, `/prototype.html` —
   gebaut von `.github/workflows/pages.yml` bei jedem Push auf `main`. Der Build
   läuft mit `BASE_URL=/fling-chess/`; die API-Basis kommt aus den Repo-Variablen
   `VITE_API_BASE` und `VITE_WS_BASE`.

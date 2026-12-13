@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="de">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Arrow Chess – Prototyp</title>
+  </head>
+  <body>
+    <p style="position: fixed; top: 0.8rem; left: 0.8rem; z-index: 10; font-size: 0.8rem">
+      <a href="./" style="color: inherit">← Fling Chess spielen</a>
+    </p>
+    <main class="app">
+      <div class="frame">
+        <header class="bar">
+          <div class="status">
+            <span class="turn" id="turn"></span>
+            <span id="statusText">Weiß am Zug</span>
+          </div>
+          <div class="actions">
+            <div class="seg" role="group" aria-label="Zieh-Modus">
+              <button type="button" data-target="highlight">Präzise</button>
+              <button type="button" data-target="fling">Schleudern</button>
+            </div>
+            <button type="button" id="reset">Neu</button>
+          </div>
+        </header>
+        <div class="board" id="board"></div>
+        <div class="tray" id="tray" hidden>
+          <label class="tray-item">
+            <span class="tray-label">Reibung</span>
+            <input type="range" id="friction" min="0" max="100" step="1" value="50" />
+          </label>
+          <label class="tray-item">
+            <input type="checkbox" id="holdLimit" />
+            <span class="tray-label">Halten max</span>
+            <input type="range" id="holdMs" min="50" max="1500" step="50" value="600" />
+            <output id="holdOut">0,60 s</output>
+          </label>
+        </div>
+      </div>
+    </main>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

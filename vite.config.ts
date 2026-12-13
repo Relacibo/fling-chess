@@ -21,7 +21,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         main: fileURLToPath(new URL('./index.html', import.meta.url)),
-        online: fileURLToPath(new URL('./online.html', import.meta.url)),
+        prototype: fileURLToPath(new URL('./prototype.html', import.meta.url)),
         sandbox: fileURLToPath(new URL('./sandbox/index.html', import.meta.url)),
       },
     },
