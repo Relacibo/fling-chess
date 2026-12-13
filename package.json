@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "perft": "esbuild scripts/perft.ts --bundle --platform=node --format=cjs --outfile=/tmp/arrow-chess-perft.cjs --log-level=warning && node /tmp/arrow-chess-perft.cjs",
     "flights": "esbuild scripts/flights-check.ts --bundle --platform=node --format=cjs --outfile=/tmp/arrow-chess-flights.cjs --log-level=warning && node /tmp/arrow-chess-flights.cjs",
+    "measure:eval": "esbuild scripts/measure-eval.ts --bundle --platform=node --format=cjs --outfile=/tmp/arrow-chess-measure-eval.cjs --log-level=warning && node /tmp/arrow-chess-measure-eval.cjs",
     "flights:gen": "esbuild scripts/flights-gen.ts --bundle --platform=node --format=esm --outfile=/tmp/arrow-chess-flights-gen.mjs --log-level=warning && node /tmp/arrow-chess-flights-gen.mjs",
     "smoke": "node scripts/ws-smoke.mjs",
     "server": "cargo run --manifest-path server/Cargo.toml",

@@ -1,0 +1,329 @@
+/* Measurement sandbox (/measure/): board + status table + data panel. */
+
+/*
+ * The board is exactly as big as on the online page (src/style.css,
+ * html.online: full height minus 1.2rem): the same gesture covers the same
+ * number of fields, otherwise the measurements would not carry over.
+ */
+:root.measure {
+  --panel: 22rem;
+  --board-scale: 1;
+  --board: calc(
+    min(calc(100dvh - 1.2rem), calc(100vw - var(--panel) - 2.4rem)) * var(--board-scale)
+  );
+}
+
+html.measure body {
+  overflow: hidden;
+}
+
+html.measure .measure-app {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 1rem;
+  min-height: 100dvh;
+  padding: 0.6rem;
+  max-width: none;
+}
+
+html.measure .measure-app .frame {
+  display: block;
+  width: var(--board);
+  flex: none;
+}
+
+html.measure .measure-app .panel {
+  width: var(--panel);
+  flex: none;
+  max-height: calc(100dvh - 1.2rem);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+html.measure .panel .bar {
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+/* ---------- status under the board ---------- */
+
+.measure-status {
+  display: grid;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.measure-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.75rem;
+  white-space: nowrap;
+}
+
+.measure-row b {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.measure-last {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.measure-last[data-state='hit'] {
+  color: #9ff0b4;
+}
+
+.measure-last[data-state='close'] {
+  color: #ffd27a;
+}
+
+.measure-gesture {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.measure-last[data-state='miss'] {
+  color: #ffb0a6;
+}
+
+.measure-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.7rem;
+  color: var(--text);
+}
+
+.measure-table th,
+.measure-table td {
+  padding: 0.1rem 0.1rem;
+  font-weight: 500;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.measure-table thead th {
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.measure-table th:first-child {
+  text-align: left;
+  color: var(--muted);
+  font-weight: 500;
+}
+
+.measure-table tbody tr + tr td,
+.measure-table tbody tr + tr th {
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+/* rest position of the throw: a small dot on the board */
+.measure-rest {
+  fill: rgba(79, 157, 255, 0.55);
+  stroke: rgba(79, 157, 255, 0.95);
+  stroke-width: 0.02;
+}
+
+.measure-rest.is-hit {
+  fill: rgba(120, 255, 150, 0.6);
+  stroke: rgba(140, 255, 170, 1);
+}
+
+.measure-rest.is-close {
+  fill: rgba(255, 200, 90, 0.6);
+  stroke: rgba(255, 210, 120, 1);
+}
+
+.measure-rest.is-hidden {
+  display: none;
+}
+
+/* ---------- panel ---------- */
+
+.measure-name input {
+  grid-column: 1 / -1;
+  width: 100%;
+  font: inherit;
+  font-size: 0.75rem;
+  padding: 0.3rem 0.5rem;
+  border-radius: 0.5rem;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+}
+
+@media (max-width: 640px) {
+  :root.measure {
+    --board: min(92vmin, calc(100dvh - 12rem));
+  }
+}
+
+html.measure .panel .measure-row {
+  flex-wrap: wrap;
+  justify-content: flex-start;
+  white-space: normal;
+}
+
+/* ---------- bounces off the board edge ---------- */
+
+.measure-wallhit {
+  fill: rgba(255, 196, 80, 0.25);
+  stroke: #ffc450;
+  stroke-width: 0.03;
+}
+
+.measure-wallhit-label {
+  fill: #ffe2a6;
+  font-size: 0.16px;
+  font-weight: 700;
+  text-anchor: middle;
+  dominant-baseline: central;
+  pointer-events: none;
+}
+
+/* ---------- guided test (default; free mode: ?free=1) ---------- */
+
+html.measure-guided .measure-app .panel {
+  display: none;
+}
+
+.guide {
+  width: var(--panel);
+  flex: none;
+  max-height: calc(100dvh - 1.2rem);
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  padding: 1.2rem;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+  color: var(--text);
+}
+
+.guide[hidden],
+.guide [hidden] {
+  display: none !important;
+}
+
+.guide-track {
+  height: 4px;
+  border-radius: 2px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.guide-bar {
+  height: 100%;
+  width: 0;
+  background: #4f9dff;
+  transition: width 0.3s ease;
+}
+
+.guide-part {
+  font-size: 0.8rem;
+  color: var(--muted);
+  letter-spacing: 0.02em;
+}
+
+.guide-task {
+  margin-top: 0.4rem;
+  font-size: 2.4rem;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.guide-count {
+  margin-top: 0.3rem;
+  font-size: 0.9rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.guide-text {
+  margin: 1rem 0 0;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.guide-result {
+  margin-top: 1.2rem;
+  display: grid;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+}
+
+.guide-result .measure-last {
+  white-space: normal;
+}
+
+.guide-screen h2 {
+  margin: 0 0 0.6rem;
+  font-size: 1.4rem;
+}
+
+.guide-screen p {
+  margin: 0 0 0.8rem;
+  font-size: 0.9rem;
+  line-height: 1.45;
+}
+
+.guide-screen .guide-small {
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.guide-name {
+  display: grid;
+  gap: 0.3rem;
+  margin: 0.4rem 0 1rem;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.guide-name input {
+  font: inherit;
+  font-size: 0.9rem;
+  padding: 0.45rem 0.6rem;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(0, 0, 0, 0.25);
+  color: var(--text);
+}
+
+.guide-button {
+  width: 100%;
+  padding: 0.7rem 1rem;
+  font: inherit;
+  font-size: 1rem;
+  font-weight: 600;
+  border: none;
+  border-radius: 10px;
+  background: #4f9dff;
+  color: #0b1220;
+  cursor: pointer;
+}
+
+.guide-button:hover {
+  background: #6aaeff;
+}
+
+.guide-link {
+  margin-top: 1rem;
+  padding: 0;
+  border: none;
+  background: none;
+  font: inherit;
+  font-size: 0.75rem;
+  color: var(--muted);
+  text-decoration: underline;
+  cursor: pointer;
+}

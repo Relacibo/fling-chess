@@ -12,7 +12,9 @@
  * - substeps of at most 4 ms, a frame is clamped to 50 ms; per substep:
  *   decelerate, advance, walls, collision.
  * - walls: center clamped to [0.5, 7.5] per axis, the velocity component into
- *   the wall is zeroed (no bounce).
+ *   the wall is zeroed (no bounce). Optional `wallBounce` (experiment, measure
+ *   page only, not ported to Rust): the component is reflected and scaled
+ *   instead, the parallel component stays — a "V" off the wall.
  * - collision if the center enters a square (other than the start square) that
  *   holds an enemy piece: a legal target => capture and stop, otherwise the
  *   throw is blocked. Own pieces are flown over.
@@ -59,6 +61,22 @@ export interface BarrierLine {
   y2: number;
 }
 
+/** One bounce off the board edge (only recorded with `wallBounce`). */
+export interface WallHit {
+  /** Which edge: left = file a, right = file h, top = rank 8, bottom = rank 1 (white at the bottom). */
+  wall: 'left' | 'right' | 'top' | 'bottom';
+  /** Piece center where it touched the edge, in board units. */
+  x: number;
+  y: number;
+  /** Simulated time since the release, in milliseconds (substep resolution). */
+  t: number;
+  /** Speed just before the bounce, squares per second. */
+  speed: number;
+  /** Velocity just before the bounce. */
+  vx: number;
+  vy: number;
+}
+
 export interface FlightOptions {
   /** Start square; the piece flies over it (it is its own square). */
   from: number;
@@ -75,6 +93,11 @@ export interface FlightOptions {
   moverColor: Color;
   /** Barrier lines the piece bounces off (velocity is negated). */
   barriers?: readonly BarrierLine[];
+  /**
+   * Experiment, not in the Rust port: restitution at the board edge (0..1).
+   * Unset or 0 = today's rule (the component into the wall is zeroed).
+   */
+  wallBounce?: number;
 }
 
 export const speedOf = (vx: number, vy: number): number => Math.sqrt(vx * vx + vy * vy);
@@ -172,6 +195,7 @@ export class Flight {
   readonly occupants: readonly (Color | null)[];
   readonly moverColor: Color;
   readonly barriers: readonly BarrierLine[];
+  readonly wallBounce: number;
 
   x: number;
   y: number;
@@ -182,6 +206,10 @@ export class Flight {
   /** True when the last step bounced off a barrier (used to reveal it). */
   hitBarrier = false;
   outcome: FlightOutcome | null = null;
+  /** Bounces off the board edge, in order (only with `wallBounce`). */
+  readonly wallHits: WallHit[] = [];
+  /** Simulated time at the end of the current substep, in ms. */
+  private clockMs = 0;
 
   constructor(options: FlightOptions) {
     this.from = options.from;
@@ -190,6 +218,7 @@ export class Flight {
     this.occupants = options.occupants;
     this.moverColor = options.moverColor;
     this.barriers = options.barriers ?? [];
+    this.wallBounce = options.wallBounce ?? 0;
     const center = centerOf(options.from);
     this.x = center.x;
     this.y = center.y;
@@ -214,6 +243,7 @@ export class Flight {
     while (remaining > 0) {
       const substep = Math.min(FLING_SUBSTEP, remaining);
       remaining -= substep;
+      this.clockMs += substep * 1000;
       this.integrate(substep, deceleration);
       if (this.outcome) return this.outcome;
     }
@@ -223,6 +253,37 @@ export class Flight {
       this.outcome = to === null ? { kind: 'miss' } : { kind: 'move', to };
     }
     return this.outcome;
+  }
+
+  /**
+   * "V" off the board edge: the overshoot is mirrored back inside, the
+   * velocity component into the wall is reversed and scaled by `wallBounce`,
+   * the parallel component is kept.
+   */
+  private bounceOffWalls(): void {
+    const e = this.wallBounce;
+    const before = { vx: this.vx, vy: this.vy, speed: this.speed };
+    const hit = (wall: WallHit['wall'], x: number, y: number): void => {
+      this.wallHits.push({ wall, x, y, t: this.clockMs, ...before });
+    };
+    if (this.x < FLING_MIN_CENTER) {
+      if (this.vx < 0) hit('left', FLING_MIN_CENTER, this.y);
+      this.x = FLING_MIN_CENTER + (FLING_MIN_CENTER - this.x) * e;
+      if (this.vx < 0) this.vx = -this.vx * e;
+    } else if (this.x > FLING_MAX_CENTER) {
+      if (this.vx > 0) hit('right', FLING_MAX_CENTER, this.y);
+      this.x = FLING_MAX_CENTER - (this.x - FLING_MAX_CENTER) * e;
+      if (this.vx > 0) this.vx = -this.vx * e;
+    }
+    if (this.y < FLING_MIN_CENTER) {
+      if (this.vy < 0) hit('top', this.x, FLING_MIN_CENTER);
+      this.y = FLING_MIN_CENTER + (FLING_MIN_CENTER - this.y) * e;
+      if (this.vy < 0) this.vy = -this.vy * e;
+    } else if (this.y > FLING_MAX_CENTER) {
+      if (this.vy > 0) hit('bottom', this.x, FLING_MAX_CENTER);
+      this.y = FLING_MAX_CENTER - (this.y - FLING_MAX_CENTER) * e;
+      if (this.vy > 0) this.vy = -this.vy * e;
+    }
   }
 
   private integrate(substep: number, deceleration: number): void {
@@ -264,19 +325,23 @@ export class Flight {
       }
     }
 
-    if (this.x < FLING_MIN_CENTER) {
-      this.x = FLING_MIN_CENTER;
-      this.vx = Math.max(0, this.vx);
-    } else if (this.x > FLING_MAX_CENTER) {
-      this.x = FLING_MAX_CENTER;
-      this.vx = Math.min(0, this.vx);
-    }
-    if (this.y < FLING_MIN_CENTER) {
-      this.y = FLING_MIN_CENTER;
-      this.vy = Math.max(0, this.vy);
-    } else if (this.y > FLING_MAX_CENTER) {
-      this.y = FLING_MAX_CENTER;
-      this.vy = Math.min(0, this.vy);
+    if (this.wallBounce > 0) {
+      this.bounceOffWalls();
+    } else {
+      if (this.x < FLING_MIN_CENTER) {
+        this.x = FLING_MIN_CENTER;
+        this.vx = Math.max(0, this.vx);
+      } else if (this.x > FLING_MAX_CENTER) {
+        this.x = FLING_MAX_CENTER;
+        this.vx = Math.min(0, this.vx);
+      }
+      if (this.y < FLING_MIN_CENTER) {
+        this.y = FLING_MIN_CENTER;
+        this.vy = Math.max(0, this.vy);
+      } else if (this.y > FLING_MAX_CENTER) {
+        this.y = FLING_MAX_CENTER;
+        this.vy = Math.min(0, this.vy);
+      }
     }
 
     const square = squareAtUnit(this.x, this.y);

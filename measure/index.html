@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="de" class="fling measure">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Arrow Chess – Mess-Sandbox</title>
+  </head>
+  <body>
+    <main class="app sandbox-app measure-app">
+      <div class="frame">
+        <div class="board" id="board"></div>
+      </div>
+
+      <aside class="guide" id="guide" hidden>
+        <div class="guide-track"><div class="guide-bar" id="guideBar"></div></div>
+        <div id="guidePlay" hidden>
+          <div class="guide-part" id="guidePart"></div>
+          <div class="guide-task" id="guideTask"></div>
+          <div class="guide-count" id="guideCount"></div>
+          <p class="guide-text" id="guideText"></p>
+          <div class="guide-result" id="guideResult"></div>
+        </div>
+        <div class="guide-screen" id="guideScreen" hidden></div>
+      </aside>
+
+      <aside class="panel">
+        <header class="bar">
+          <div class="status">
+            <span class="turn"></span>
+            <span id="taskText">Ziel</span>
+          </div>
+          <div class="actions">
+            <a class="bar-link" href="/">Einzelspieler</a>
+            <a class="bar-link" href="/sandbox/">Sandbox</a>
+            <a class="bar-link" href="/prototype.html">Prototyp</a>
+          </div>
+        </header>
+
+        <div class="measure-status">
+          <div class="measure-row">
+            <span>Wurf <b id="throwCount">0/30</b></span>
+            <span>Treffer im Block <b id="blockRate">–</b></span>
+            <span id="lastResult" class="measure-last">bereit</span>
+          </div>
+          <div class="measure-gesture" id="gestureInfo">Halten – · Wischweg – · Tempo –</div>
+          <table class="measure-table" id="distTable"></table>
+        </div>
+        <div class="panel-head">
+          <h1>Mess-Sandbox</h1>
+          <button type="button" id="export">Export JSON</button>
+        </div>
+        <p class="panel-note">
+          Hier werden echte Würfe gesammelt: eine Geste, ein Datensatz. Beim
+          Aufnehmen rechnet nur das heutige Modell (Mausgeschwindigkeit der
+          letzten 110 ms vor dem Loslassen) – alles Weitere läuft offline über
+          <code>npm run measure:eval -- datei.json</code>. Kein Wischlimit und
+          keine Zeitfrist: wirf so, wie du im Spiel werfen würdest.
+        </p>
+
+        <h2>Aufgabe</h2>
+        <div class="seg" id="tasks">
+          <button type="button" data-task="target" class="is-active">Ziel</button>
+          <button type="button" data-task="intent">Absicht</button>
+          <button type="button" data-task="repeat">Wiederholung</button>
+        </div>
+        <p class="panel-hint" id="taskHint"></p>
+
+        <h2>Brett</h2>
+        <label class="ctrl">
+          <span>Brettgröße (100 % = wie online)</span>
+          <output id="scaleOut">100 %</output>
+          <input type="range" id="scale" min="0.4" max="1" step="0.05" value="1" />
+        </label>
+        <p class="panel-hint" id="squareInfo">–</p>
+
+        <h2>Physik</h2>
+        <label class="check">
+          <input type="checkbox" id="bounce" checked />
+          <span>Abprallen am Rand (Experiment, Dämpfung 0,6)</span>
+        </label>
+
+        <h2>Daten</h2>
+        <label class="ctrl measure-name">
+          <span>Name</span>
+          <input type="text" id="name" placeholder="dein-name" autocomplete="off" spellcheck="false" />
+        </label>
+        <button type="button" id="undo">Letzten Wurf verwerfen</button>
+        <button type="button" id="clear">Alles löschen</button>
+        <p class="panel-foot" id="storeInfo">–</p>
+
+        <h2>Was gespeichert wird</h2>
+        <p class="panel-hint">
+          Pro Wurf: alle Pointer-Proben (Zeit in ms, Position in Feldern) samt
+          Start- und Endpunkt, Startfeld, Zielfeld, Brettbreite in Pixel,
+          Zeigertyp, <code>devicePixelRatio</code> und das Ergebnis des heutigen
+          Modells. Damit lassen sich später verschiedene Wurfmodelle auf genau
+          denselben Gesten vergleichen.
+        </p>
+      </aside>
+    </main>
+    <script type="module" src="/src/measure/main.ts"></script>
+  </body>
+</html>

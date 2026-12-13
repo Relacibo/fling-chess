@@ -23,6 +23,7 @@ export default defineConfig({
         main: fileURLToPath(new URL('./index.html', import.meta.url)),
         prototype: fileURLToPath(new URL('./prototype.html', import.meta.url)),
         sandbox: fileURLToPath(new URL('./sandbox/index.html', import.meta.url)),
+        measure: fileURLToPath(new URL('./measure/index.html', import.meta.url)),
       },
     },
   },

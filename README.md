@@ -11,6 +11,7 @@ npm run dev      # http://localhost:5173
 npm run build    # typecheck + production build
 npm run perft    # Move-Generator gegen bekannte Perft-Werte prüfen
 npm run flights  # Wurf-Physik gegen fixtures/flights.json prüfen
+npm run measure:eval -- datei.json   # gesammelte Würfe auswerten (siehe Mess-Sandbox)
 ```
 
 Zu zweit über das Netz: siehe [Multiplayer](#multiplayer).
@@ -161,6 +162,90 @@ Physik (`src/fling.ts`), entscheidet aber lokal. Für echtes Multiplayer müsste
 die Zugzeit serverseitig laufen und der Server den Faktor und die Weite genauso
 rechnen — deshalb ist der Turbo dort noch nicht drin.
 
+## Mess-Sandbox (`/measure/`)
+
+Zum Sammeln echter Würfe, **nur im Browser** (kein Server, kein Login): Hier
+wird nichts entschieden, nur gemessen. Auf einem leeren Brett steht eine Dame auf
+dem Startfeld, das Zielfeld ist blau markiert; geworfen wird wie im Spiel — kein
+Wischlimit, keine Zeitfrist. Jede Geste landet als Rohdaten im Speicher: alle
+Pointer-Proben aus `getCoalescedEvents()` (Zeit in ms, Position in Feldern),
+Start- und Endpunkt, Brettbreite und Feldgröße in Pixel (`boardPx`,
+`squarePx`, `squareDevicePx`), Zeigertyp und `devicePixelRatio`. So lassen sich später verschiedene Wurfmodelle auf
+**genau denselben** Gesten vergleichen.
+
+```bash
+npm run dev      # http://localhost:5173/measure/          geführter Test
+                 # http://localhost:5173/measure/?free=1   freier Modus mit allen Schaltern
+npm run build    # danach liegt /measure/ in dist/measure/
+```
+
+**Geführter Test (Standard, zum Verschicken):** Rechts steht nur, was als
+Nächstes zu tun ist. Vier Teile, zusammen 91 Würfe (etwa 10 Minuten): Ziel
+(30, volles Brett), Wiederholung (2× 8 auf dasselbe Ziel, mindestens 3 Felder),
+Ziel auf kleinerem Brett (30, 70 %), Absicht (15). Brettgröße und Abprallen sind
+fest vorgegeben, zwischen den Teilen kommt eine Pause mit „Weiter“, am Ende ein
+Button zum Herunterladen (`measure-test-<name>-<datum>.json`). Der Fortschritt
+bleibt beim Neuladen erhalten. Jeder Wurf trägt `protocol: "guided-v1"` und
+`section`. Gespeichert wird getrennt vom freien Modus
+(`arrowchess:measure:guided`).
+
+**Freier Modus (`?free=1`):** alle Aufgaben, Regler und Schalter, wie unten
+beschrieben.
+
+Drei Aufgabentypen, oben umschaltbar:
+
+- **Ziel** — zufälliges Startfeld, Ziel 1–7 Felder entfernt (gerade oder
+  diagonal) oder ein Springer-Sprung (rund 20 %). Die Distanzen sind
+  gleichmäßig gemischt, nur Ziele auf dem Brett kommen vor.
+- **Absicht** — kein Ziel, stattdessen steht „schwach“, „mittel“ oder „stark“
+  da; geworfen wird so, wie es dasteht.
+- **Wiederholung** — 10× dasselbe Start/Ziel hintereinander: zeigt die Streuung
+  der Hand.
+
+Das Brett ist so groß wie auf der Online-Seite (volle Höhe). Der Regler
+**Brettgröße** (40–100 %) verkleinert es, um dieselben Aufgaben bei anderen
+Feldgrößen zu werfen; die Feldgröße steht darunter und wird pro Wurf
+gespeichert. **Abprallen am Rand** (Schalter, Dämpfung 0,6) ist ein
+Physik-Experiment (`wallBounce` in `src/fling.ts`, im Spiel und im Server
+nicht aktiv); ob es an war, steht ebenfalls im Wurf. Jeder Abpraller wird mit
+Wand, Stelle, Zeitpunkt nach dem Loslassen und Tempo gespeichert
+(`liveModel.wallHits`), auf dem Brett als nummerierter Ring markiert (wie der Ruhepunkt
+in der kurzen Pause bis zur nächsten Aufgabe) und in der Statuszeile genannt. Die Auswertung zeigt
+pro Modell, wie viele Würfe den Rand berührt haben und wie viele Treffer erst
+über den Rand kamen.
+
+Nach dem Loslassen rechnet die Seite den Wurf mit dem **heutigen** Modell
+(Mausgeschwindigkeit der letzten 110 ms vor dem Loslassen, gekappt auf
+16 Felder/s) und animiert ihn mit derselben Physik wie das Spiel. Die
+Ruheposition markiert ein kleiner Punkt; unter 4 Feldern/s heißt das „zu
+schwach“ — gespeichert wird der Wurf trotzdem. Die Statuszeile zählt den Block
+(30 Würfe), die Trefferquote im Block und die Trefferquote nach Distanz.
+
+Alles liegt in `localStorage` (`arrowchess:measure`); **Export JSON** lädt
+`measure-<name>-<datum>.json` mit `{version, name, created, throws}` herunter —
+genau das Format, das die Auswertung liest.
+
+```bash
+npm run measure:eval -- measure-dein-name-2026-01-01.json [weitere.json ...]
+```
+
+`scripts/measure-eval.ts` spielt jeden Ziel-Wurf (auch Wiederholungen) durch
+vier Modelle und vergleicht, wo die Figur liegen bleibt; dazu eine Tabelle nach
+Feldgröße (20-px-Stufen):
+
+| Modell | Geschwindigkeit |
+| --- | --- |
+| `heute` | Gerade durch die letzten 110 ms vor dem Loslassen (wie `sampleVelocity` in `src/online/board.ts`, nur die Proben, die das Spiel ohne Coalescing sieht) |
+| `online` | wie `heute`, aber losgelassen wie online: nach 0,5 Feldern Wischweg oder 250 ms |
+| `regression` | Kleinste Quadrate über die letzten 60 ms |
+| `peak` | höchste geglättete Geschwindigkeit (gleitendes 30-ms-Fenster) im ganzen Wisch, Richtung vom Start- zum Endpunkt |
+
+Ausgegeben wird pro Modell und Distanz (1–7, Springer separat): Anzahl,
+Trefferquote, mittlerer Weitenfehler (signiert, entlang der Zielrichtung),
+mittlerer Seitenfehler und der Anteil „zu schwach“. Für Absicht-Würfe kommen
+Mittelwert und Streuung der Geschwindigkeit pro Ansage dazu — damit sieht man,
+ob „stark“ wirklich schneller ist und wie weit die Modelle auseinanderliegen.
+
 ## Wie es gebaut ist
 
 - `src/main.ts` – Board, Pointer-Handling, Feld-Highlight, optionales SVG-Overlay
@@ -181,6 +266,8 @@ rechnen — deshalb ist der Turbo dort noch nicht drin.
   Umwandlung, Schach/Matt/Patt), verifiziert per Perft (Startstellung, Kiwipete,
   Bauernendspiel, Umwandlungsstellung).
 - `scripts/perft.ts` – der Perft-Check.
+- `scripts/measure-eval.ts` – die Offline-Auswertung der Mess-Sandbox: dieselben
+  Gesten durch drei Wurfmodelle, Trefferquote und Fehler pro Distanz.
 - `fixtures/flights.json` – 21 Wurf-Fälle (1- und 2-Feld-Würfe, Überschießen,
   Kollisionsschlag, Blockade, überflogene eigene Figuren, Wand, Reibungs-
   Extreme). `npm run flights` prüft sie in TypeScript, `cargo test` in Rust;
@@ -425,7 +512,7 @@ offenlegen.
 ## Deployment
 
 - **Frontend (GitHub Pages):** <https://relacibo.github.io/fling-chess/> (Spiel)
-  und `/sandbox/`, `/prototype.html` —
+  und `/sandbox/`, `/measure/`, `/prototype.html` —
   gebaut von `.github/workflows/pages.yml` bei jedem Push auf `main`. Der Build
   läuft mit `BASE_URL=/fling-chess/`; die API-Basis kommt aus den Repo-Variablen
   `VITE_API_BASE` und `VITE_WS_BASE`.
