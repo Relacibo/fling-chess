@@ -64,11 +64,11 @@ async function request(token?: string): Promise<Identity> {
   }
   if (!response.ok) {
     const detail = (await response.json().catch(() => null)) as { error?: string } | null;
-    throw new Error(detail?.error ?? `Gast-Token nicht erhältlich (${response.status})`);
+    throw new Error(detail?.error ?? `Guest token unavailable (${response.status})`);
   }
   const value = (await response.json()) as Partial<Identity>;
   if (!value.token || !value.sub || typeof value.exp !== 'number') {
-    throw new Error('Der Server hat kein vollständiges Gast-Token geliefert');
+    throw new Error('The server did not return a complete guest token');
   }
   return { token: value.token, sub: value.sub, exp: value.exp };
 }

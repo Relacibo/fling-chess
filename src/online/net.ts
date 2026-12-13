@@ -125,7 +125,7 @@ export async function createRoom(): Promise<Room> {
   }
   const room = (await response.json()) as Partial<Room>;
   if (!room.game || !room.link) {
-    throw new Error('Der Server hat keine vollständige Partie geliefert');
+    throw new Error('The server did not return a complete game');
   }
   return {
     game: room.game,
@@ -159,7 +159,7 @@ export async function joinRoom(game: string, invite?: string): Promise<JoinedRoo
     throw new Error(detail?.error ?? `Beitritt fehlgeschlagen (${response.status})`);
   }
   const room = (await response.json()) as Partial<JoinedRoom>;
-  if (!room.game) throw new Error('Der Server hat keine Partie geliefert');
+  if (!room.game) throw new Error('The server did not return a game');
   return { game: room.game, seat: room.seat ?? null };
 }
 
@@ -189,7 +189,7 @@ export function joinQueue(
       .then(({ token }) => {
         if (!closed) socket.send(JSON.stringify({ type: 'auth', token }));
       })
-      .catch(() => onError('Gast-Token nicht erhältlich – bitte die Seite neu laden'));
+      .catch(() => onError('Guest token unavailable – please reload the page'));
   });
 
   socket.addEventListener('message', (event) => {
@@ -202,11 +202,11 @@ export function joinQueue(
     if (message.type === 'matched' && message.game && message.seat) {
       onMatched(message as QueueMatch);
     } else if (message.type === 'error') {
-      onError(message.message ?? 'Die Suche ist fehlgeschlagen');
+      onError(message.message ?? 'Matchmaking failed');
     }
   });
   socket.addEventListener('error', () => {
-    if (!closed) onError('Suche nicht erreichbar');
+    if (!closed) onError('Matchmaking unreachable');
   });
   socket.addEventListener('close', () => {
     if (!closed) onClose();
@@ -255,7 +255,7 @@ export class Connection {
           this.handlers.onOpen();
         })
         .catch(() => {
-          this.handlers.onError('Gast-Token nicht erhältlich – bitte die Seite neu laden');
+          this.handlers.onError('Guest token unavailable – please reload the page');
         });
     });
 
@@ -264,7 +264,7 @@ export class Connection {
       try {
         message = JSON.parse(String(event.data)) as ServerMessage;
       } catch {
-        this.handlers.onError('Unlesbare Nachricht vom Server');
+        this.handlers.onError('Unreadable message from the server');
         return;
       }
       switch (message.type) {
@@ -300,7 +300,7 @@ export class Connection {
     });
 
     socket.addEventListener('error', () => {
-      this.handlers.onError('Verbindung zum Server fehlgeschlagen');
+      this.handlers.onError('Could not connect to the server');
     });
   }
 

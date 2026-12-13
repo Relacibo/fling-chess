@@ -13,7 +13,7 @@ import {
   type ServerState,
 } from './net';
 
-const COLOR_NAME: Record<Color, string> = { w: 'Weiß', b: 'Schwarz' };
+const COLOR_NAME: Record<Color, string> = { w: 'White', b: 'Black' };
 
 const params = new URLSearchParams(window.location.search);
 /** Challenge link of the room this tab created (empty when we joined a link). */
@@ -55,7 +55,7 @@ const resumeGameEl = document.getElementById('resumeGame') as HTMLElement;
 const resumeButton = document.getElementById('resumeButton') as HTMLButtonElement;
 const forgetButton = document.getElementById('forgetButton') as HTMLButtonElement;
 
-const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
+const LOBBY_HINT = 'Both players get 1:00 minute.';
 /**
  * The newest game this browser played. Only the id is stored: which seat you
  * play is decided by the server from your guest identity, so there is no seat
@@ -143,18 +143,18 @@ function startChallenge(): void {
   setLobbyBusy(true);
   stopQueue();
   linkRow.hidden = true;
-  lobbyHint.textContent = 'Spiel wird erstellt …';
+  lobbyHint.textContent = 'Creating game …';
   void createRoom()
     .then((room) => {
       roomLink = room.link;
       spectatorLink = room.spectatorLink;
       linkEl.value = room.link;
       linkRow.hidden = false;
-      lobbyHint.textContent = 'Link teilen – du spielst Weiß.';
+      lobbyHint.textContent = 'Share the link – you play White.';
       openGame(room.game);
     })
     .catch((error: unknown) => {
-      lobbyHint.textContent = error instanceof Error ? error.message : 'Unbekannter Fehler';
+      lobbyHint.textContent = error instanceof Error ? error.message : 'Unknown error';
     })
     .finally(() => setLobbyBusy(false));
 }
@@ -170,9 +170,9 @@ function startQueue(): void {
   window.history.replaceState(null, '', location.pathname);
   setLobbyBusy(false);
   linkRow.hidden = true;
-  lobbyHint.textContent = 'Zufälliger Gegner – beide Seiten bekommen 1:00 Minute.';
+  lobbyHint.textContent = 'Random opponent – both sides get 1:00 minute.';
   queueRow.hidden = false;
-  queueStatus.textContent = 'Suche Gegner …';
+  queueStatus.textContent = 'Looking for an opponent …';
   cancelQueueEl.disabled = false;
   const handle = joinQueue(
     (match) => {
@@ -189,7 +189,7 @@ function startQueue(): void {
       if (queue !== handle) return;
       queue = null;
       queueRow.hidden = true;
-      lobbyHint.textContent = 'Suche beendet – nochmal versuchen?';
+      lobbyHint.textContent = 'Search stopped – try again?';
     },
   );
   queue = handle;
@@ -206,7 +206,7 @@ function openGame(game: string): void {
   queueRow.hidden = true;
   shareEl.hidden = !roomLink;
   shareSpectatorEl.hidden = !spectatorLink;
-  document.title = `Arrow Chess – ${game}`;
+  document.title = `Fling Chess – ${game}`;
 
   connection?.close();
   connection = new Connection(game, tabId(), {
@@ -218,13 +218,13 @@ function openGame(game: string): void {
     },
     onClose: () => {
       ownThrow = false;
-      if (!fatal) showError('Verbindung getrennt – versuche erneut …');
+      if (!fatal) showError('Disconnected – reconnecting …');
     },
     onFatal: (message) => {
       fatal = true;
       ownThrow = false;
-      seatEl.textContent = 'Sitz in einem anderen Fenster';
-      statusEl.textContent = 'Hier ist keine Verbindung mehr';
+      seatEl.textContent = 'Seat is in another window';
+      statusEl.textContent = 'No connection here anymore';
       showError(message);
     },
     onOpen: () => {
@@ -248,7 +248,7 @@ async function openFromLink(game: string, invite?: string): Promise<void> {
     const joined = await joinRoom(game, invite);
     game = joined.game;
   } catch (error) {
-    problem = error instanceof Error ? error.message : 'Beitritt fehlgeschlagen';
+    problem = error instanceof Error ? error.message : 'Could not join';
   }
   openGame(game);
   if (problem) showError(problem);
@@ -268,7 +268,7 @@ function backToLobby(): void {
   linkRow.hidden = true;
   lobbyHint.textContent = LOBBY_HINT;
   window.history.replaceState(null, '', location.pathname);
-  document.title = 'Arrow Chess – zu zweit';
+  document.title = 'Fling Chess – 1 vs 1';
   paintResume();
 }
 
@@ -302,7 +302,7 @@ quickGameEl.addEventListener('click', startQueue);
 againQuickEl.addEventListener('click', startQueue);
 cancelQueueEl.addEventListener('click', () => {
   stopQueue();
-  lobbyHint.textContent = 'Suche abgebrochen.';
+  lobbyHint.textContent = 'Search cancelled.';
 });
 lobbyButton.addEventListener('click', backToLobby);
 
@@ -326,11 +326,11 @@ async function copyLink(text: string): Promise<void> {
   if (!text) return;
   try {
     await navigator.clipboard.writeText(text);
-    showError('Link kopiert');
+    showError('Link copied');
   } catch {
     linkEl.value = text;
     linkEl.select();
-    showError('Link markiert – bitte mit Strg+C kopieren');
+    showError('Link selected – press Ctrl+C to copy');
   }
 }
 
@@ -344,11 +344,11 @@ const board = new Board(boardEl, {
     ownThrow = true;
     board.playLocalThrow(from, vx, vy, flushPending);
     if (!connection.throwPiece(from, vx, vy)) {
-      showError('Keine Verbindung zum Server');
+      showError('No connection to the server');
       ownThrow = false;
     }
   },
-  onDropBlocked: () => showError('Nur werfen – kurz wischen'),
+  onDropBlocked: () => showError('Throwing only – short swipe'),
   canMove: (color: Color) => {
     if (!state || state.status !== 'playing') return false;
     if (state.promotion) return false;
@@ -360,7 +360,7 @@ const board = new Board(boardEl, {
     myColor !== null &&
     state.turn !== myColor,
   onBarrier: (barrier) => {
-    if (!connection?.barrier(barrier)) showError('Keine Verbindung zum Server');
+    if (!connection?.barrier(barrier)) showError('No connection to the server');
   },
   // the thrower only learns about the barrier when his throw hits it
   onBarrierHit: () => {
@@ -396,7 +396,7 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
   seat = nextSeat;
   myColor = nextSeat !== 'spec' ? nextState.colors[nextSeat] : null;
   seatEl.textContent =
-    myColor === null ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[myColor]}`;
+    myColor === null ? 'You are watching' : `You play ${COLOR_NAME[myColor]}`;
   if (nextState.last) shownTs = nextState.last.ts;
   board.setFlipped(myColor === 'b');
   gameEl.classList.toggle('is-black', myColor === 'b');
@@ -480,22 +480,23 @@ function paintHud(): void {
   if (pending) {
     statusEl.textContent =
       myColor === pending.color
-        ? 'Beförderung: Figur wählen'
-        : `${COLOR_NAME[pending.color]} wählt die Beförderung …`;
+        ? 'Promotion: pick a piece'
+        : `${COLOR_NAME[pending.color]} is choosing a promotion …`;
   } else if (state.status === 'waiting') {
-    statusEl.textContent = myColor === null ? 'Warte auf Spieler …' : 'Warte auf Gegner …';
+    statusEl.textContent =
+      myColor === null ? 'Waiting for a player …' : 'Waiting for an opponent …';
   } else if (state.status === 'over') {
     statusEl.textContent = resultText(state.result);
   } else {
-    statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
+    statusEl.textContent = `${COLOR_NAME[state.turn]} to move`;
   }
   const defending =
     state.status === 'playing' && myColor !== null && state.turn !== myColor;
   barrierHint.hidden = !defending;
   if (defending) {
     barrierHint.textContent = state.barrier
-      ? 'Barriere steht – neu ziehen ersetzt sie'
-      : 'Du verteidigst: kurz ziehen = Barriere (Kante oder Diagonale)';
+      ? 'Barrier is up – draw again to replace it'
+      : 'You defend: short drag = barrier (edge or diagonal)';
   }
 
   afterGameEl.hidden = state.status !== 'over';
@@ -506,7 +507,11 @@ function paintHud(): void {
     const votes = state.rematch;
     const mine = seat === 'spec' ? false : votes[seat];
     const theirs = seat === 'w' ? votes.b : seat === 'b' ? votes.w : false;
-    againEl.textContent = mine ? 'Warte auf Gegner …' : theirs ? 'Revanche annehmen' : 'Revanche';
+    againEl.textContent = mine
+      ? 'Waiting for opponent …'
+      : theirs
+        ? 'Accept rematch'
+        : 'Rematch';
     againEl.disabled = mine || seat === 'spec';
   }
   paintPromotion();
@@ -514,8 +519,8 @@ function paintHud(): void {
   if (myColor !== null) {
     seatEl.textContent =
       state.status === 'waiting'
-        ? `Du spielst ${COLOR_NAME[myColor]} – warte auf Gegner`
-        : `Du spielst ${COLOR_NAME[myColor]}`;
+        ? `You play ${COLOR_NAME[myColor]} – waiting for an opponent`
+        : `You play ${COLOR_NAME[myColor]}`;
   }
   paintClocks();
 }
@@ -532,10 +537,10 @@ const PROMO_GLYPH: Record<'q' | 'r' | 'b' | 'n', string> = {
 };
 
 const PROMO_NAME: Record<'q' | 'r' | 'b' | 'n', string> = {
-  q: 'Dame',
-  r: 'Turm',
-  b: 'Läufer',
-  n: 'Springer',
+  q: 'Queen',
+  r: 'Rook',
+  b: 'Bishop',
+  n: 'Knight',
 };
 
 let promoEl: HTMLDivElement | null = null;
@@ -581,13 +586,13 @@ function paintPromotion(): void {
 function resultText(result: string | null): string {
   switch (result) {
     case '1-0':
-      return 'Weiß gewinnt';
+      return 'White wins';
     case '0-1':
-      return 'Schwarz gewinnt';
+      return 'Black wins';
     case '1/2-1/2':
-      return 'Remis';
+      return 'Draw';
     default:
-      return 'Partie beendet';
+      return 'Game over';
   }
 }
 
@@ -648,7 +653,7 @@ async function boot(): Promise<void> {
     newGameEl.disabled = true;
     quickGameEl.disabled = true;
     lobbyHint.textContent =
-      error instanceof Error ? error.message : 'Gast-Token nicht erhältlich';
+      error instanceof Error ? error.message : 'Guest token unavailable';
   }
   const initialGame = params.get('g');
   if (initialGame) {

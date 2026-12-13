@@ -1,11 +1,11 @@
 <!doctype html>
-<html lang="de" class="online">
+<html lang="en" class="online">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="color-scheme" content="dark" />
     <link rel="icon" href="data:," />
-    <title>Fling Chess – zu zweit</title>
+    <title>Fling Chess – 1 vs 1</title>
   </head>
   <body>
     <main class="app">
@@ -13,19 +13,19 @@
         <aside class="side side-left">
           <div class="status">
             <span class="turn" id="turn"></span>
-            <span id="statusText">Verbinde …</span>
+            <span id="statusText">Connecting …</span>
           </div>
           <p class="barrier-hint" id="barrierHint" hidden></p>
           <div class="actions">
-            <button type="button" id="share" hidden>Link kopieren</button>
-            <button type="button" id="shareSpectator" hidden>Zuschauer-Link</button>
+            <button type="button" id="share" hidden>Copy link</button>
+            <button type="button" id="shareSpectator" hidden>Spectator link</button>
             <button type="button" id="lobbyButton">Lobby</button>
           </div>
           <div class="after-game" id="afterGame" hidden>
-            <button type="button" id="again">Revanche</button>
-            <button type="button" id="againQuick">Zufälliger Gegner</button>
+            <button type="button" id="again">Rematch</button>
+            <button type="button" id="againQuick">Random opponent</button>
           </div>
-          <span class="tray-item" id="seatText">Du schaust zu</span>
+          <span class="tray-item" id="seatText">You are watching</span>
           <span class="tray-item is-error" id="errorText"></span>
         </aside>
 
@@ -36,11 +36,11 @@
         <aside class="side side-right">
           <div class="clocks" id="clocks">
             <div class="clock" id="clockB" data-color="b">
-              <span class="clock-name">Schwarz</span>
+              <span class="clock-name">Black</span>
               <span class="clock-time">1:00</span>
             </div>
             <div class="clock" id="clockW" data-color="w">
-              <span class="clock-name">Weiß</span>
+              <span class="clock-name">White</span>
               <span class="clock-time">1:00</span>
             </div>
           </div>
@@ -48,35 +48,30 @@
       </div>
 
       <section class="lobby" id="lobby" hidden>
-        <h1>Fling Chess zu zweit</h1>
+        <h1>Fling Chess – 1 vs 1</h1>
         <p class="lobby-text">
-          Figuren werden geschleudert, die Physik rechnet der Server. Zwei Wege
-          ins Spiel: einen Link an eine Person schicken (du spielst Weiß) oder
-          einen zufälligen Gegner suchen.
+          Pieces are flung, the server does the physics. Two ways into a game:
+          send a link to someone (you play White) or look for a random opponent.
         </p>
         <div class="lobby-modes">
-          <button type="button" id="newGame">Gegner einladen</button>
-          <button type="button" id="quickGame">Zufälliger Gegner</button>
+          <button type="button" id="newGame">Invite a friend</button>
+          <button type="button" id="quickGame">Random opponent</button>
         </div>
         <div class="resume-row" id="resumeRow" hidden>
-          <span>Laufende Partie <code id="resumeGame"></code></span>
-          <button type="button" id="resumeButton">Fortsetzen</button>
-          <button type="button" id="forgetButton">Verwerfen</button>
+          <span>Game in progress <code id="resumeGame"></code></span>
+          <button type="button" id="resumeButton">Resume</button>
+          <button type="button" id="forgetButton">Discard</button>
         </div>
         <div class="queue-row" id="queueRow" hidden>
-          <span id="queueStatus">Suche Gegner …</span>
-          <button type="button" id="cancelQueue">Abbrechen</button>
+          <span id="queueStatus">Looking for an opponent …</span>
+          <button type="button" id="cancelQueue">Cancel</button>
         </div>
         <div class="link-row" id="linkRow" hidden>
           <input id="link" readonly />
-          <button type="button" id="copy">Kopieren</button>
-          <button type="button" id="open">Öffnen</button>
+          <button type="button" id="copy">Copy</button>
+          <button type="button" id="open">Open</button>
         </div>
-        <p class="lobby-hint" id="lobbyHint">Beide Spieler haben 1:00 Minute.</p>
-        <p class="lobby-links">
-          <a href="./sandbox/">Sandkasten</a>
-          <a href="./prototype.html">Prototyp</a>
-        </p>
+        <p class="lobby-hint" id="lobbyHint">Both players get 1:00 minute.</p>
       </section>
     </main>
     <script type="module" src="/src/online/main.ts"></script>
