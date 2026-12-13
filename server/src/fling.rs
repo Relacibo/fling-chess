@@ -99,7 +99,7 @@ pub fn occupants_of(game: &Chess) -> Vec<Option<Color>> {
 pub fn finish_outcome_into_move(game: &Chess, from: usize, outcome: FlightOutcome) -> Option<usize> {
   match outcome {
     FlightOutcome::Move { to } => {
-      if game.target_squares(from).contains(&to) {
+      if game.capture_targets(from).contains(&to) {
         Some(to)
       } else {
         None
@@ -236,7 +236,7 @@ pub fn simulate(options: FlightOptions<'_>) -> FlightOutcome {
 
 /// Resolves a throw for a position: the returned square is a legal destination.
 pub fn resolve(game: &Chess, from: usize, vx: f64, vy: f64, friction: f64) -> (FlightOutcome, Option<usize>) {
-  let targets = game.target_squares(from);
+  let targets = game.capture_targets(from);
   let occupants = occupants_of(game);
   let mover = match game.squares.get(from).and_then(|square| *square) {
     Some(piece) if piece.color == game.turn => piece.color,
@@ -261,10 +261,27 @@ pub fn resolve(game: &Chess, from: usize, vx: f64, vy: f64, friction: f64) -> (F
 
 /// Applies a resolved throw (promotion resolves to a queen).
 pub fn apply_throw(game: &mut Chess, from: usize, to: usize) -> Option<PieceKind> {
-  let mv = game.find_move(from, to)?;
+  let mv = game.find_capture_move(from, to)?;
   let promotion = mv.promotion;
   game.make_move(&mv);
   promotion
+}
+
+/// Applies the promotion the player picked. Returns false when the move is not
+/// a promotion of that shape.
+pub fn apply_promotion(
+  game: &mut Chess,
+  from: usize,
+  to: usize,
+  kind: PieceKind,
+) -> bool {
+  match game.find_capture_promotion(from, to, kind) {
+    Some(mv) => {
+      game.make_move(&mv);
+      true
+    }
+    None => false,
+  }
 }
 
 #[cfg(test)]
@@ -300,7 +317,7 @@ mod tests {
     let mut failures: Vec<String> = Vec::new();
     for fixture in &fixtures {
       let game = Chess::from_fen(&fixture.fen).expect("fixture fen");
-      let targets = game.target_squares(fixture.from);
+      let targets = game.capture_targets(fixture.from);
       let occupants = occupants_of(&game);
       let outcome = simulate(FlightOptions {
         from: fixture.from,

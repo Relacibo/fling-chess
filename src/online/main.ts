@@ -1,7 +1,7 @@
 import '../style.css';
 import { type Color } from '../chess/engine';
 import { config } from '../config';
-import { Board, type BoardLast } from './board';
+import { Board, type BoardLast, type RenderOverrides } from './board';
 import {
   Connection,
   createGame,
@@ -121,9 +121,15 @@ const board = new Board(boardEl, {
   },
   canMove: (color: Color) => {
     if (!state || state.status !== 'playing') return false;
+    if (state.promotion) return false;
     return seat === color && state.turn === color;
   },
-}, { showHints: config.showMoveHints });
+}, {
+  showHints: config.showMoveHints,
+  // Mode: factor 1, max swipe 0.5 fields, friction 0.1, no trajectory preview.
+  friction: 0.1,
+  maxGesture: () => 0.5,
+});
 
 let connection: Connection | null = null;
 
@@ -131,13 +137,22 @@ let connection: Connection | null = null;
  * server state
  * ------------------------------------------------------------------ */
 
+/** The pending pawn is still on `from` in the FEN; draw it on the target. */
+function promotionOverrides(next: ServerState): RenderOverrides {
+  if (!next.promotion) return {};
+  return {
+    hide: next.promotion.from,
+    show: { square: next.promotion.to, type: 'p', color: next.promotion.color },
+  };
+}
+
 function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState): void {
   seat = nextSeat;
   seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
   if (nextState.last) shownTs = nextState.last.ts;
   state = nextState;
   receivedAt = performance.now();
-  board.setPosition(nextState.fen, nextState.last);
+  board.setPosition(nextState.fen, nextState.last, promotionOverrides(nextState));
   paintHud();
   startClock();
 }
@@ -167,8 +182,12 @@ function applyState(next: ServerState): void {
   state = next;
   receivedAt = performance.now();
 
+  // The pawn on its way to promotion is still on `from` in the FEN: keep it
+  // drawn on the target square until the piece is picked.
+  const overrides = promotionOverrides(next);
+
   if (!animate) {
-    board.setPosition(next.fen, last);
+    board.setPosition(next.fen, last, overrides);
     paintHud();
     return;
   }
@@ -183,25 +202,29 @@ function applyState(next: ServerState): void {
   board.playRemoteThrow(next.fen, boardLast, () => {
     paintHud();
     flushPending();
-  });
+  }, overrides);
   paintHud();
 }
 
 function paintHud(): void {
   if (!state) return;
   turnEl.dataset.color = state.turn;
-  const check = state.status === 'playing' && board.game.inCheck();
-  statusWrap.classList.toggle('is-check', check);
+  statusWrap.classList.remove('is-check');
 
-  if (state.status === 'waiting') {
+  const pending = state.status === 'playing' ? state.promotion : null;
+  if (pending) {
+    statusEl.textContent =
+      seat === pending.color
+        ? 'Beförderung: Figur wählen'
+        : `${COLOR_NAME[pending.color]} wählt die Beförderung …`;
+  } else if (state.status === 'waiting') {
     statusEl.textContent = seat === 'spec' ? 'Warte auf Spieler …' : 'Warte auf Gegner …';
   } else if (state.status === 'over') {
     statusEl.textContent = resultText(state.result);
-  } else if (check) {
-    statusEl.textContent = `Schach – ${COLOR_NAME[state.turn]} am Zug`;
   } else {
     statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
   }
+  paintPromotion();
 
   if (seat !== 'spec') {
     seatEl.textContent =
@@ -210,6 +233,62 @@ function paintHud(): void {
         : `Du spielst ${COLOR_NAME[seat]}`;
   }
   paintClocks();
+}
+
+/* ------------------------------------------------------------------ *
+ * promotion picker (lichess style, on the target square)
+ * ------------------------------------------------------------------ */
+
+const PROMO_GLYPH: Record<'q' | 'r' | 'b' | 'n', string> = {
+  q: '♛',
+  r: '♜',
+  b: '♝',
+  n: '♞',
+};
+
+const PROMO_NAME: Record<'q' | 'r' | 'b' | 'n', string> = {
+  q: 'Dame',
+  r: 'Turm',
+  b: 'Läufer',
+  n: 'Springer',
+};
+
+let promoEl: HTMLDivElement | null = null;
+
+function hidePromotion(): void {
+  promoEl?.remove();
+  promoEl = null;
+}
+
+function paintPromotion(): void {
+  const pending = state?.status === 'playing' ? state.promotion : null;
+  const mine = pending !== null && seat !== 'spec' && pending.color === seat;
+  if (!pending || !mine) {
+    hidePromotion();
+    return;
+  }
+  if (promoEl && promoEl.dataset.to === String(pending.to)) return;
+  hidePromotion();
+
+  const el = document.createElement('div');
+  el.className = 'promotion';
+  el.dataset.to = String(pending.to);
+  el.dataset.color = pending.color;
+  el.style.left = `${(pending.to % 8) * 12.5}%`;
+  el.style.top = `${Math.floor(pending.to / 8) * 12.5}%`;
+  for (const kind of ['q', 'r', 'b', 'n'] as const) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.textContent = PROMO_GLYPH[kind];
+    button.title = PROMO_NAME[kind];
+    button.dataset.piece = kind;
+    button.addEventListener('click', () => {
+      connection?.promote(kind);
+    });
+    el.append(button);
+  }
+  board.el.append(el);
+  promoEl = el;
 }
 
 function resultText(result: string | null): string {

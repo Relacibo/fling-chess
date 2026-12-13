@@ -3,6 +3,9 @@
 //! * `POST /api/games`        – create a game, returns `{"id": "..."}`
 //! * `GET  /api/games/:id`    – current state of a game
 //! * `GET  /ws/:id`           – websocket: first socket white, second black, rest spectators
+//!
+//! King capture, no check and no mate: the game ends when a king is missing.
+//! Throws and drops send only the impulse; the flight is recomputed here.
 //! * anything else            – `dist/` (when it exists), i.e. the Vite build
 //!
 //! The server is authoritative for the throw physics: clients send an impulse,
@@ -32,6 +35,7 @@ use serde_json::{json, Value};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 
+use chess::PieceKind;
 use game::{Game, Seat};
 
 #[derive(Clone, Default)]
@@ -187,6 +191,23 @@ fn handle_client_message(game: &Game, seat: Seat, value: &Value) -> Option<Strin
         return Some(error_json("Startfeld außerhalb des Bretts"));
       }
       game.throw(seat, from, vx, vy).err().map(|message| error_json(&message))
+    }
+    "promote" => {
+      let kind = value
+        .get("piece")
+        .and_then(Value::as_str)
+        .and_then(|text| text.chars().next())
+        .and_then(PieceKind::from_char);
+      let Some(kind) = kind else {
+        return Some(error_json("Beförderung braucht piece (q, r, b, n)"));
+      };
+      if !matches!(
+        kind,
+        PieceKind::Queen | PieceKind::Rook | PieceKind::Bishop | PieceKind::Knight
+      ) {
+        return Some(error_json("Beförderung braucht piece (q, r, b, n)"));
+      }
+      game.promote(seat, kind).err().map(|message| error_json(&message))
     }
     "drop" => {
       let from = value.get("from").and_then(Value::as_u64).map(|v| v as usize);

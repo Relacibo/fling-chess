@@ -154,7 +154,22 @@ export class Chess {
     return this.legalMoves().filter((move) => move.from === square);
   }
 
+  /**
+   * King-capture rules (the online game): every pseudo-legal move, including
+   * moves that leave the own king attacked. A king may be captured — there is
+   * no check and no mate.
+   */
+  captureMoves(): Move[] {
+    return this.pseudoMoves();
+  }
+
+  captureMovesFrom(square: number): Move[] {
+    return this.captureMoves().filter((move) => move.from === square);
+  }
+
   isLegal(move: Move): boolean {
+    // No king left: nothing to defend, so any pseudo-legal move is fine.
+    if (this.kingSquare(move.color) < 0) return true;
     const undo = this.apply(move);
     const ok = !this.isAttacked(this.kingSquare(move.color), other(move.color));
     this.undo(undo);

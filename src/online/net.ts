@@ -4,9 +4,11 @@
  * Protocol (JSON text frames), see README "Multiplayer":
  *   client -> server  {"type":"throw","from":<sq>,"vx":<f>,"vy":<f>}
  *                     {"type":"drop","from":<sq>,"to":<sq>}
+ *                     {"type":"promote","piece":"q"|"r"|"b"|"n"}
  *                     {"type":"ping"}
  *   server -> client  {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
  *                     {"type":"state", ...}
+ *                     {"type":"error","message":"..."}
  *                     {"type":"error","message":"..."}
  *                     {"type":"pong"}
  */
@@ -22,6 +24,13 @@ export interface ServerLast {
   ts: number;
 }
 
+/** A pawn reached the last rank; the move waits for this choice. */
+export interface ServerPromotion {
+  from: number;
+  to: number;
+  color: 'w' | 'b';
+}
+
 export interface ServerState {
   fen: string;
   turn: 'w' | 'b';
@@ -29,6 +38,7 @@ export interface ServerState {
   result: string | null;
   clock: { w: number; b: number };
   last: ServerLast | null;
+  promotion: ServerPromotion | null;
 }
 
 export type ServerMessage =
@@ -157,6 +167,11 @@ export class Connection {
 
   drop(from: number, to: number): boolean {
     return this.send({ type: 'drop', from, to });
+  }
+
+  /** Picks the piece after a pawn reached the last rank. */
+  promote(piece: 'q' | 'r' | 'b' | 'n'): boolean {
+    return this.send({ type: 'promote', piece });
   }
 
   ping(): boolean {

@@ -847,3 +847,47 @@ button:active {
     max-height: none;
   }
 }
+
+/* Promotion picker: four pieces stacked on the target square. */
+.promotion {
+  position: absolute;
+  z-index: 6;
+  display: flex;
+  flex-direction: column;
+  width: 12.5%;
+  height: 50%;
+  border-radius: 0.35rem;
+  overflow: hidden;
+  background: var(--panel, #1b1f24);
+  box-shadow: 0 10px 30px -10px rgba(0, 0, 0, 0.9);
+}
+
+.promotion button {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font-size: min(4.2vw, 2.1rem);
+  line-height: 1;
+  cursor: pointer;
+}
+
+.promotion button:hover,
+.promotion button:focus-visible {
+  background: rgba(255, 255, 255, 0.14);
+  outline: none;
+}
+
+.promotion[data-color='w'] button {
+  color: #f4f1e8;
+  text-shadow: 0 0 2px rgba(0, 0, 0, 0.8);
+}
+
+.promotion[data-color='b'] button {
+  color: #1b1d21;
+  text-shadow: 0 0 2px rgba(255, 255, 255, 0.35);
+}

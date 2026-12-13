@@ -9,13 +9,13 @@ use serde::Serialize;
 use serde_json::json;
 use tokio::sync::broadcast;
 
-use crate::chess::{Chess, Color};
+use crate::chess::{Chess, Color, PieceKind};
 use crate::fling;
 
 /// Clock per side in milliseconds (no increment).
 pub const CLOCK_MS: i64 = 60_000;
 /// Online friction is fixed so both clients animate the same path.
-pub const FRICTION: f64 = 0.5;
+pub const FRICTION: f64 = 0.1;
 /// Broadcast buffer per game.
 const BROADCAST_CAPACITY: usize = 64;
 
@@ -61,6 +61,15 @@ pub struct Clock {
   pub b: i64,
 }
 
+/// A pawn landed on the last rank: the move waits for the piece the player
+/// picked. `fen` still shows the pawn on `from` until the choice arrives.
+#[derive(Clone, Debug, Serialize)]
+pub struct Pending {
+  pub from: usize,
+  pub to: usize,
+  pub color: String,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct State {
   pub fen: String,
@@ -69,6 +78,7 @@ pub struct State {
   pub result: Option<String>,
   pub clock: Clock,
   pub last: Option<Last>,
+  pub promotion: Option<Pending>,
 }
 
 pub struct Inner {
@@ -78,6 +88,7 @@ pub struct Inner {
   clocks: [i64; 2],
   turn_started: Option<Instant>,
   last: Option<Last>,
+  promotion: Option<Pending>,
   seats: [Option<u64>; 2],
 }
 
@@ -115,6 +126,7 @@ impl Game {
         clocks: [CLOCK_MS, CLOCK_MS],
         turn_started: None,
         last: None,
+        promotion: None,
         seats: [None, None],
       }),
     }
@@ -211,6 +223,16 @@ impl Game {
     result
   }
 
+  /// Picks the promotion piece after a pawn reached the last rank.
+  pub fn promote(&self, seat: Seat, kind: PieceKind) -> Result<(), String> {
+    let result = {
+      let mut inner = self.lock();
+      promote_into(&mut inner, seat, kind)
+    };
+    self.broadcast();
+    result
+  }
+
   /// Precise drop onto a field: validated against the legal moves.
   pub fn drop(&self, seat: Seat, from: usize, to: usize) -> Result<(), String> {
     let result = {
@@ -253,6 +275,7 @@ impl Inner {
         b: self.clocks[1],
       },
       last: self.last.clone(),
+      promotion: self.promotion.clone(),
     }
   }
 
@@ -265,6 +288,9 @@ impl Inner {
     }
     if self.status == Status::Over {
       return Err("Die Partie ist vorbei".to_string());
+    }
+    if self.promotion.is_some() {
+      return Err("Beförderung ausstehend".to_string());
     }
     if self.chess.turn != color {
       return Err("Du bist nicht am Zug".to_string());
@@ -291,10 +317,14 @@ impl Inner {
     }
   }
 
-  /// Bookkeeping after a successful move: clock, mate / stalemate, next turn.
+  /// Bookkeeping after a successful move: clock, king capture, next turn.
+  ///
+  /// No check, no mate: the game is over when a king is gone. After the move
+  /// the side to move is the one whose king may have been captured.
   fn finish_move(&mut self) {
     self.turn_started = Some(Instant::now());
-    if self.chess.is_checkmate() {
+    self.promotion = None;
+    if self.chess.king_square(self.chess.turn).is_none() {
       self.status = Status::Over;
       self.result = Some(
         if self.chess.turn == Color::White {
@@ -303,9 +333,6 @@ impl Inner {
           "1-0".to_string()
         },
       );
-    } else if self.chess.is_stalemate() {
-      self.status = Status::Over;
-      self.result = Some("1/2-1/2".to_string());
     } else {
       self.status = Status::Playing;
       self.result = None;
@@ -346,11 +373,27 @@ fn throw_into(
   let (_, to) = fling::resolve(&inner.chess, from, vx, vy, FRICTION);
   match to {
     Some(to) => {
-      fling::apply_throw(&mut inner.chess, from, to);
-      inner.finish_move();
+      let promotes = inner
+        .chess
+        .find_capture_move(from, to)
+        .and_then(|mv| mv.promotion)
+        .is_some();
+      if promotes {
+        // the pawn touched down on the last rank: wait for the piece
+        inner.promotion = Some(Pending {
+          from,
+          to,
+          color: piece.color.as_char().to_string(),
+        });
+        inner.turn_started = Some(Instant::now());
+      } else {
+        fling::apply_throw(&mut inner.chess, from, to);
+        inner.finish_move();
+      }
     }
     None => {
-      // a failed throw does not pass the turn, but it does restart the clock
+      // a miss passes the turn and restarts the clock
+      inner.chess.pass_turn();
       inner.turn_started = Some(Instant::now());
     }
   }
@@ -362,6 +405,27 @@ fn throw_into(
     thrown: true,
     ts: epoch_ms(),
   });
+  Ok(())
+}
+
+fn promote_into(inner: &mut Inner, seat: Seat, kind: PieceKind) -> Result<(), String> {
+  let Some(pending) = inner.promotion.clone() else {
+    return Err("Keine Beförderung ausstehend".to_string());
+  };
+  let Some(color) = seat.color() else {
+    return Err("Zuschauer können nicht ziehen".to_string());
+  };
+  if pending.color != color.as_char().to_string() {
+    return Err("Das ist nicht deine Beförderung".to_string());
+  }
+  inner.settle_clock();
+  if inner.status != Status::Playing {
+    return Err("Die Partie läuft nicht".to_string());
+  }
+  if !fling::apply_promotion(&mut inner.chess, pending.from, pending.to, kind) {
+    return Err("Ungültige Beförderung".to_string());
+  }
+  inner.finish_move();
   Ok(())
 }
 
@@ -382,10 +446,19 @@ fn drop_into(inner: &mut Inner, seat: Seat, from: usize, to: usize) -> Result<()
   }
   let mv = inner
     .chess
-    .find_move(from, to)
+    .find_capture_move(from, to)
     .ok_or_else(|| "Ungültiger Zug".to_string())?;
-  inner.chess.make_move(&mv);
-  inner.finish_move();
+  if mv.promotion.is_some() {
+    inner.promotion = Some(Pending {
+      from,
+      to,
+      color: piece.color.as_char().to_string(),
+    });
+    inner.turn_started = Some(Instant::now());
+  } else {
+    inner.chess.make_move(&mv);
+    inner.finish_move();
+  }
   inner.last = Some(Last {
     from,
     to: Some(to),
@@ -427,8 +500,8 @@ mod tests {
   #[test]
   fn e2_is_thrown_to_e4_and_then_it_is_blacks_turn() {
     let game = game_with_two_players();
-    // e2 = 52, e4 = 36, a two field throw needs ~14.14 squares/s
-    game.throw(Seat::W, 52, 0.0, -14.14).expect("throw accepted");
+    // e2 = 52, e4 = 36, a two field throw needs ~9.88 squares/s at friction 0.1
+    game.throw(Seat::W, 52, 0.0, -9.88).expect("throw accepted");
     let state = game.state();
     assert_eq!(state.turn, "b");
     assert!(state.last.as_ref().unwrap().thrown);
@@ -439,8 +512,8 @@ mod tests {
   #[test]
   fn same_seat_may_not_throw_twice() {
     let game = game_with_two_players();
-    game.throw(Seat::W, 52, 0.0, -14.14).expect("first throw");
-    let error = game.throw(Seat::W, 51, 0.0, -14.14).unwrap_err();
+    game.throw(Seat::W, 52, 0.0, -9.88).expect("first throw");
+    let error = game.throw(Seat::W, 51, 0.0, -9.88).unwrap_err();
     assert_eq!(error, "Du bist nicht am Zug");
   }
 
@@ -462,11 +535,12 @@ mod tests {
   }
 
   #[test]
-  fn a_missed_throw_keeps_the_position_and_the_turn() {
+  fn a_missed_throw_keeps_the_position_and_passes_the_turn() {
     let game = game_with_two_players();
-    game.throw(Seat::W, 57, 0.0, -16.0).expect("throw accepted");
+    // a1 straight up hits nothing: the pawn slides past a2/a3 and misses
+    game.throw(Seat::W, 56, 0.0, -16.0).expect("throw accepted");
     let state = game.state();
-    assert_eq!(state.turn, "w");
+    assert_eq!(state.turn, "b");
     assert_eq!(state.last.as_ref().unwrap().to, None);
     assert!(state.fen.starts_with("rnbqkbnr/pppppppp"));
   }
@@ -481,28 +555,55 @@ mod tests {
   }
 
   #[test]
-  fn a_throw_to_the_last_rank_promotes_to_a_queen() {
+  fn a_throw_to_the_last_rank_waits_for_the_promotion_piece() {
     let game = game_with_two_players();
     {
       let mut inner = game.lock();
       inner.chess = Chess::from_fen("7k/P7/8/8/8/8/8/7K w - - 0 1").unwrap();
     }
-    game.throw(Seat::W, 8, 0.0, -14.0).expect("throw accepted");
+    // a7 = 8, a8 = 0: one field at friction 0.1 needs ~6.98 squares/s
+    game.throw(Seat::W, 8, 0.0, -6.98).expect("throw accepted");
+    let state = game.state();
+    assert_eq!(state.turn, "w", "the move is not finished yet");
+    assert_eq!(state.last.as_ref().unwrap().to, Some(0));
+    let pending = state.promotion.clone().expect("promotion pending");
+    assert_eq!((pending.from, pending.to, pending.color.as_str()), (8, 0, "w"));
+    assert!(state.fen.starts_with("7k/P7/8"), "pawn moved too early? {}", state.fen);
+
+    game.promote(Seat::W, PieceKind::Knight).expect("knight");
     let state = game.state();
     assert_eq!(state.turn, "b");
-    assert!(state.fen.starts_with("Q6k/8/8/8/8/8/8/7K"), "{}", state.fen);
-    assert_eq!(state.last.as_ref().unwrap().to, Some(0));
+    assert!(state.promotion.is_none());
+    assert!(state.fen.starts_with("N6k/8/8/8/8/8/8/7K"), "{}", state.fen);
   }
 
   #[test]
-  fn a_drop_to_the_last_rank_promotes_to_a_queen() {
+  fn a_drop_to_the_last_rank_waits_for_the_promotion_piece() {
     let game = game_with_two_players();
     {
       let mut inner = game.lock();
       inner.chess = Chess::from_fen("7k/P7/8/8/8/8/8/7K w - - 0 1").unwrap();
     }
     game.drop(Seat::W, 8, 0).expect("promotion drop");
-    assert!(game.state().fen.starts_with("Q6k"), "{}", game.state().fen);
+    assert!(game.state().promotion.is_some());
+    assert!(game.throw(Seat::W, 8, 0.0, -6.98).is_err(), "no second move");
+    game.promote(Seat::B, PieceKind::Queen).expect_err("not black's promotion");
+    game.promote(Seat::W, PieceKind::Rook).expect("rook");
+    assert!(game.state().fen.starts_with("R6k"), "{}", game.state().fen);
+  }
+
+  #[test]
+  fn capturing_the_king_wins() {
+    let game = game_with_two_players();
+    {
+      let mut inner = game.lock();
+      inner.chess = Chess::from_fen("7k/8/8/8/8/8/8/Q6K w - - 0 1").unwrap();
+    }
+    game.drop(Seat::W, 56, 7).expect("Qa1xh8");
+    let state = game.state();
+    assert_eq!(state.status, Status::Over);
+    assert_eq!(state.result.as_deref(), Some("1-0"));
+    assert!(!state.fen.contains('k'), "{}", state.fen);
   }
 
   #[test]

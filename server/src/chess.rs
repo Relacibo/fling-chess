@@ -54,7 +54,7 @@ impl PieceKind {
     }
   }
 
-  fn from_char(c: char) -> Option<PieceKind> {
+  pub fn from_char(c: char) -> Option<PieceKind> {
     Some(match c {
       'p' => PieceKind::Pawn,
       'n' => PieceKind::Knight,
@@ -317,12 +317,14 @@ impl Chess {
     )
   }
 
+#[allow(dead_code)]
   pub fn legal_moves(&self) -> Vec<Move> {
     let mut moves = self.pseudo_moves();
     moves.retain(|mv| self.is_legal(mv));
     moves
   }
 
+#[allow(dead_code)]
   pub fn legal_moves_from(&self, square: usize) -> Vec<Move> {
     self
       .legal_moves()
@@ -331,6 +333,7 @@ impl Chess {
       .collect()
   }
 
+#[allow(dead_code)]
   /// Legal destination squares of the piece on `square`, deduplicated and in
   /// move-generation order (promotions collapse to one entry).
   pub fn target_squares(&self, square: usize) -> Vec<usize> {
@@ -341,6 +344,58 @@ impl Chess {
       }
     }
     out
+  }
+
+  /// Destination squares under king-capture rules: no self-check filter, so a
+  /// king can be captured and a pinned piece may still move. Promotions
+  /// collapse to one entry.
+  pub fn capture_targets(&self, square: usize) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    for mv in self.pseudo_moves() {
+      if mv.from == square && !out.contains(&mv.to) {
+        out.push(mv.to);
+      }
+    }
+    out
+  }
+
+  /// Finds a king-capture move; promotions resolve to a queen.
+  pub fn find_capture_move(&self, from: usize, to: usize) -> Option<Move> {
+    if from >= 64 || to >= 64 || from == to {
+      return None;
+    }
+    let candidates: Vec<Move> = self
+      .pseudo_moves()
+      .into_iter()
+      .filter(|mv| mv.from == from && mv.to == to)
+      .collect();
+    candidates
+      .iter()
+      .find(|mv| mv.promotion == Some(PieceKind::Queen))
+      .copied()
+      .or_else(|| candidates.first().copied())
+  }
+
+  /// Finds the promotion move for the piece the player picked.
+  pub fn find_capture_promotion(
+    &self,
+    from: usize,
+    to: usize,
+    kind: PieceKind,
+  ) -> Option<Move> {
+    if from >= 64 || to >= 64 || from == to {
+      return None;
+    }
+    self
+      .pseudo_moves()
+      .into_iter()
+      .find(|mv| mv.from == from && mv.to == to && mv.promotion == Some(kind))
+  }
+
+  /// Passes the turn without a move (a missed throw). En passant expires.
+  pub fn pass_turn(&mut self) {
+    self.turn = self.turn.other();
+    self.ep = None;
   }
 
   pub fn is_legal(&self, mv: &Move) -> bool {
@@ -385,10 +440,12 @@ impl Chess {
     })
   }
 
+#[allow(dead_code)]
   pub fn is_checkmate(&self) -> bool {
     self.in_check(self.turn) && self.legal_moves().is_empty()
   }
 
+#[allow(dead_code)]
   pub fn is_stalemate(&self) -> bool {
     !self.in_check(self.turn) && self.legal_moves().is_empty()
   }
@@ -807,6 +864,15 @@ mod tests {
       game.takeback();
     }
     nodes
+  }
+
+  #[test]
+  fn capture_rules_ignore_check() {
+    // White is checked by the rook on e3; under king-capture rules the queen may
+    // still move to h2, which plain chess forbids.
+    let game = Chess::from_fen("4k3/8/8/8/8/4r3/8/4K2Q w - - 0 1").unwrap();
+    assert!(!game.target_squares(63).contains(&55));
+    assert!(game.capture_targets(63).contains(&55));
   }
 
   #[test]

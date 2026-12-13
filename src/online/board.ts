@@ -95,7 +95,7 @@ interface Flying {
   done: (outcome: FlightOutcome) => void;
 }
 
-interface RenderOverrides {
+export interface RenderOverrides {
   /** Do not draw the piece on this square (the flying one will arrive). */
   hide?: number;
   /** Draw this piece even though the FEN has no piece here. */
@@ -103,7 +103,7 @@ interface RenderOverrides {
 }
 
 /** Friction is fixed online so client and server animate the same path. */
-export const ONLINE_FRICTION = 0.5;
+export const ONLINE_FRICTION = 0.1;
 
 export class Board {
   readonly el: HTMLDivElement;
@@ -112,7 +112,7 @@ export class Board {
 
   private hooks: BoardHooks;
   private showHints: boolean;
-  private preview = true;
+  private preview = false;
   private friction: number;
   private factor: (() => number) | null;
   private maxGesture: (() => number) | null;
@@ -221,7 +221,7 @@ export class Board {
   /** Renders a server position. */
   setPosition(fen: string, last: BoardLast | null, overrides: RenderOverrides = {}): void {
     this.game = new Chess(fen);
-    this.targets = groupMoves(this.game.legalMoves());
+    this.targets = groupMoves(this.game.captureMoves());
     this.renderPosition(overrides);
     this.paintSquares(last);
   }
@@ -231,10 +231,15 @@ export class Board {
    * position is shown: the old position supplies the flying piece and the
    * occupancy the authorities used.
    */
-  playRemoteThrow(fen: string, last: BoardLast, done: () => void): void {
+  playRemoteThrow(
+    fen: string,
+    last: BoardLast,
+    done: () => void,
+    final: RenderOverrides = {},
+  ): void {
     const mover = this.game.squares[last.from];
     if (!mover || this.flying) {
-      this.setPosition(fen, last);
+      this.setPosition(fen, last, final);
       done();
       return;
     }
@@ -246,7 +251,7 @@ export class Board {
     });
     const el = this.pieceEls.get(last.from);
     if (!el) {
-      this.setPosition(fen, last);
+      this.setPosition(fen, last, final);
       done();
       return;
     }
@@ -262,7 +267,7 @@ export class Board {
         moverColor: mover.color,
       }),
       () => {
-        this.setPosition(fen, last);
+        this.setPosition(fen, last, final);
         done();
       },
     );
@@ -379,10 +384,6 @@ export class Board {
     if (last) {
       this.squareEls[last.from].classList.add('last-move');
       if (last.to !== null) this.squareEls[last.to].classList.add('last-move');
-    }
-    if (this.game.inCheck()) {
-      const king = this.game.kingSquare(this.game.turn);
-      if (king >= 0) this.squareEls[king].classList.add('in-check');
     }
   }
 

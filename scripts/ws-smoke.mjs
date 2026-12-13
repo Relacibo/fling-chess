@@ -142,8 +142,8 @@ async function main() {
   const started = await white.next(stateWith((state) => state.status === 'playing'));
   check(started.clock.w === 60_000 && started.clock.b === 60_000, 'both clocks start at 60 s');
 
-  // e2 (52) → e4 (36) with a two field impulse
-  white.send({ type: 'throw', from: 52, vx: 0, vy: -14.14 });
+  // e2 (52) → e4 (36) with a two field impulse at friction 0.1
+  white.send({ type: 'throw', from: 52, vx: 0, vy: -9.88 });
   const forWhite = await white.next(stateWith((state) => state.last !== null && state.last.from === 52));
   const forBlack = await black.next(stateWith((state) => state.last !== null && state.last.from === 52));
   for (const [label, state] of [['white', forWhite], ['black', forBlack]]) {
@@ -154,7 +154,7 @@ async function main() {
   }
 
   // the same seat may not throw twice
-  white.send({ type: 'throw', from: 51, vx: 0, vy: -14.14 });
+  white.send({ type: 'throw', from: 51, vx: 0, vy: -9.88 });
   const rejection = await white.next(byType('error'));
   check(typeof rejection.message === 'string', `second throw by white rejected: ${rejection.message}`);
 
@@ -178,6 +178,17 @@ async function main() {
   const dropped = await white.next(stateWith((state) => state.last !== null && state.last.from === 12));
   check(dropped.last.to === 28 && dropped.last.thrown === false, 'drop e7e5 arrived as a drop');
   check(dropped.turn === 'w', 'white to move again');
+
+  // a missed throw passes the turn to the opponent
+  white.send({ type: 'throw', from: 56, vx: 0, vy: -16 });
+  const missed = await white.next(
+    stateWith((state) => state.last !== null && state.last.from === 56 && state.last.to === null),
+  );
+  check(missed.turn === 'b', 'a miss hands the turn to black');
+  check(
+    String(missed.fen).startsWith('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR b'),
+    `a miss leaves the position alone: ${missed.fen}`,
+  );
 
   for (const client of [white, black, spectator]) client.close();
 

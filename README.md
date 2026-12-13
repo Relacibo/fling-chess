@@ -46,8 +46,10 @@ wird mit der Wischgeschwindigkeit geworfen:
   Zug schlagen darf, wird die Figur geschlagen und der Flug endet dort. Eine
   Figur, die der Zug *nicht* schlagen darf, wirkt wie eine Wand (kein Zug).
   Eigene Figuren werden überflogen.
-- Schachregeln gelten weiterhin: nur legale Züge werden ausgeführt (kein
-  Selbatschach, keine blockierten Linien, Rochade, en passant, Umwandlung).
+- Schachregeln gelten im Einzelspieler-Prototyp weiterhin: nur legale Züge
+  werden ausgeführt (kein Selbatschach, keine blockierten Linien, Rochade,
+  en passant, Umwandlung). Im Mehrspieler gilt stattdessen
+  [König schlagen](#regeln).
 - Zu schwach gewischt (unter 4 Feldern/s) heißt: kein Wurf, sondern ein Drop
   auf das Feld unter dem Cursor. Zu weit gewischt heißt: kein legales Feld in
   Reichweite, die Figur rutscht zurück.
@@ -242,13 +244,36 @@ spielt **Schwarz**, jedes weitere Fenster schaut nur zu. Beide Seiten haben
 wird sie lokal mitgezählt. Solange der zweite Spieler fehlt, steht „Warte auf
 Gegner“.
 
-Gezogen wird wie im Einzelspieler: schnelle Wischbewegung = Wurf (mit
-Flugbahn-Vorschau), langsames Ziehen = präziser Drop auf das Feld unter dem
-Cursor. Die Zug-Hinweise (`?hints=1`) gelten auch hier. Der eigene Wurf wird
-sofort lokal animiert, die Bestätigung des Servers
-holt den Stand danach per FEN nach; der gegnerische Wurf wird aus
-`last.from/vx/vy` nachgespielt. Die Reibung ist im Mehrspieler **fest 0,5**,
-damit beide Seiten und der Server dieselbe Bahn rechnen.
+Gezogen wird per Wurf: schnelle Wischbewegung = Wurf, langsames Ziehen =
+präziser Drop auf das Feld unter dem Cursor. Eine Flugbahn-Vorschau gibt es
+nicht. Die Zug-Hinweise (`?hints=1`) gelten auch hier. Der eigene Wurf wird
+sofort lokal animiert, die Bestätigung des Servers holt den Stand danach per
+FEN nach; der gegnerische Wurf wird aus `last.from/vx/vy` nachgespielt.
+
+Der Modus ist für beide Seiten fest verdrahtet, damit Client und Server
+dieselbe Bahn rechnen:
+
+| Einstellung | Wert |
+| --- | --- |
+| Faktor | **1,0** (keine Zeitrampe) |
+| Max. Wischweg | **0,5 Felder**, danach wird automatisch losgelassen |
+| Reibung | **0,1** |
+| Flugbahn-Vorschau | aus |
+
+### Regeln
+
+- **König schlagen statt Matt.** Es gibt kein Schach und kein Matt: Ein Zug,
+  der den eigenen König im Schach lässt, ist erlaubt, und wer den gegnerischen
+  König schlägt, gewinnt sofort (`1-0` / `0-1`).
+- **Fehlwurf: Gegner ist dran.** Kommt der Wurf auf keinem legalen Zielfeld zur
+  Ruhe (zu kurz, zu weit, an einer Wand), bleibt die Figur stehen und der
+  Gegner ist am Zug — die Uhr des Werfenden läuft weiter.
+- **Beförderung wie bei Lichess.** Erreicht ein Bauer die letzte Reihe, wartet
+  der Zug: Auf dem Zielfeld erscheint die Auswahl Dame/Turm/Läufer/Springer,
+  erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
+  noch auf seinem Startfeld; `state.promotion` sagt, wo er landet.
+- **Kein Patt, kein Remis.** Übrig bleibt der Zeitablauf: wem die Uhr ausgeht,
+  verliert.
 
 ### Protokoll
 
@@ -257,6 +282,7 @@ Websocket-Textframes, JSON:
 ```
 Client → Server   {"type":"throw","from":<0..63>,"vx":<f>,"vy":<f>}
                   {"type":"drop","from":<0..63>,"to":<0..63>}
+                  {"type":"promote","piece":"q"|"r"|"b"|"n"}
                   {"type":"ping"}
 Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
                   {"type":"state", <state>}
@@ -273,13 +299,19 @@ Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state
   "status": "waiting|playing|over",
   "result": null,
   "clock": { "w": 60000, "b": 60000 },
-  "last": { "from": 52, "to": 36, "vx": 0, "vy": -14.14, "thrown": true, "ts": 1765... }
+  "last": { "from": 52, "to": 36, "vx": 0, "vy": -9.88, "thrown": true, "ts": 1765... },
+  "promotion": null
 }
 ```
 
-`result` ist `"1-0"`, `"0-1"` oder `"1/2-1/2"` (Matt, Patt oder Zeitablauf),
-sonst `null`. `last.to` ist `null`, wenn der Wurf danebenging oder blockiert
-wurde; `last` ist `null` vor dem ersten Zug. Falscher Sitz, falscher Zug oder
+`result` ist `"1-0"` oder `"0-1"` (König geschlagen oder Zeitablauf), sonst
+`null`; Remis gibt es nicht. `last.to` ist `null`, wenn der Wurf danebenging
+oder blockiert wurde; `last` ist `null` vor dem ersten Zug. `promotion` ist
+entweder `null` oder `{"from":52,"to":4,"color":"w"}`: dann wartet der Zug auf
+ein `promote` des Spielers, dessen Farbe dort steht.
+
+`{"type":"promote","piece":"n"}` gilt nur für den ausstehenden Zug; die FEN
+zeigt den Bauern bis dahin noch auf `from`. Falscher Sitz, falscher Zug oder
 Unsinn im JSON kommen als `{"type":"error"}` zurück.
 
 HTTP: `POST /api/games` → `{"id":"..."}`, `GET /api/games/:id` →
@@ -314,6 +346,14 @@ und dass ein Drop von Schwarz ankommt.
 - Das Brett ist für beide immer aus Weiß-Sicht (keine gespiegelte Ansicht).
 - Bei Zeitablauf entscheidet der Server (Tick alle 200 ms); die Anzeige kann
   dadurch um Sekundenbruchteile danebenliegen.
+- Während einer offenen Beförderung läuft die Uhr des Spielers weiter; wer sie
+  verstreichen lässt, verliert auf Zeit.
+
+## Lizenz
+
+AGPL-3.0-or-later — siehe [LICENSE](LICENSE). Wer den Server als Dienst
+anbietet und ihn verändert, muss die Änderungen unter derselben Lizenz
+offenlegen.
 
 ## Deployment
 

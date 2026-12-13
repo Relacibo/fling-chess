@@ -56,7 +56,7 @@ const DEFAULTS: SandboxConfig = {
   shrinkReach: false,
   friction: 0.15,
   missPass: false,
-  preview: true,
+  preview: false,
   hints: false,
 };
 
