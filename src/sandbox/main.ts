@@ -7,6 +7,8 @@
  */
 
 import '../style.css';
+import { gestureLimitFor } from '../ball';
+import { config } from '../config';
 import { Chess, START_FEN, type Color } from '../chess/engine';
 import { Board, type BoardLast } from '../online/board';
 
@@ -41,7 +43,7 @@ interface SandboxConfig {
   hints: boolean;
 }
 
-// The key keeps the old name: historischer Präfix, bleibt.
+// The key keeps the old `arrowchess:` prefix on purpose.
 const STORE_KEY = 'arrowchess:sandbox';
 
 const DEFAULTS: SandboxConfig = {
@@ -247,7 +249,9 @@ function paintRange(turnMs: number): void {
 
 function paintMeter(turnMs: number): void {
   const factor = factorAt(turnMs);
-  const limit = gestureLimitAt(turnMs);
+  // the board raises the effective limit for the ball model (run-up), the meter
+  // must show the limit the gesture is really released at
+  const limit = gestureLimitFor(gestureLimitAt(turnMs), config.model);
   meterFactorEl.textContent = `${fmt(factor)}×`;
   meterGestureEl.textContent =
     gestureUsed === null ? `${fmt(limit)} F` : `${fmt(gestureUsed)} / ${fmt(limit)} F`;

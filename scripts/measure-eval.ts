@@ -1,25 +1,45 @@
 /**
  * Offline evaluation of the throws recorded in the measurement sandbox
- * (`/measure/`): the same gestures are replayed through three release models,
+ * (`/measure/`): the same gestures are replayed through several release models,
  * each throw is run with the real physics from `src/fling.ts`, and the landing
  * points are compared with the target.
  *
  *   npm run measure:eval -- measure-name-2026-01-01.json [more.json ...]
  *
  * Models:
- *   heute       the live model: straight line through the last 110 ms before
- *               the release (exactly `sampleVelocity` from src/online/board.ts,
- *               only the samples the game sees, released at pointerup)
- *   online      like heute, but released where the online page would: after a
- *               0.5-field swipe or 250 ms after pointerdown
+ *   heute       the legacy model: straight line through the last 110 ms before
+ *               the release (`legacyVelocity` from src/ball.ts, the same code
+ *               the page and the game run; only the samples the game sees,
+ *               released at pointerup)
+ *   online      like heute, but released where the online page would with the
+ *               legacy model: after a 0.5-field swipe or 250 ms after pointerdown
  *   regression  least squares of x and y over the last 60 ms before the release
  *   peak        highest smoothed speed over any 30 ms window of the swipe,
  *               direction from the down point to the up point
+ *   ball τ×aMax the ball on the rubber band (`replayBall` from src/ball.ts) over
+ *               a small grid of time constants and acceleration caps
+ *
+ * Every model returns the impulse unclamped; the cap the throw was recorded
+ * with (`physics.maxSpeed`, 16 for old files) is applied afterwards.
  */
 
 import { readFileSync } from 'node:fs';
+import {
+  BALL_DEFAULT_A_MAX,
+  BALL_DEFAULT_TAU_MS,
+  legacyVelocity,
+  replayBall,
+  type ThrowModel,
+} from '../src/ball';
 import { fileOf, rankOf, type Color } from '../src/chess/engine';
-import { Flight, FLING_MIN_KICK, SIMULATION_FRAME, clampImpulse, speedOf } from '../src/fling';
+import {
+  Flight,
+  FLING_MAX_SPEED,
+  FLING_MIN_KICK,
+  SIMULATION_FRAME,
+  clampImpulse,
+  speedOf,
+} from '../src/fling';
 
 /* ------------------------------------------------------------------ *
  * the recorded data (see src/measure/main.ts)
@@ -45,8 +65,8 @@ interface StoredThrow {
   /** Board width and one field in CSS pixels (squarePx is newer). */
   boardPx?: number;
   squarePx?: number;
-  /** Physics of the live throw; absent = no wall bounce. */
-  physics?: { wallBounce?: number };
+  /** Physics of the live throw; absent = no wall bounce, cap 16, legacy. */
+  physics?: { wallBounce?: number; maxSpeed?: number; model?: ThrowModel; tau?: number; aMax?: number };
 }
 
 interface StoredFile {
@@ -88,17 +108,9 @@ function gameSamples(record: StoredThrow): Sample[] {
   return samples.filter((sample, index) => index === 0 || sample.f === 1);
 }
 
-/** `sampleVelocity` from src/online/board.ts, released at time `now`. */
+/** `legacyVelocity` (src/ball.ts), released at time `now`. */
 function sampleVelocity(samples: readonly Sample[], now: number): { vx: number; vy: number } {
-  const newest = samples.at(-1);
-  if (!newest || now - newest.t > 80) return ZERO;
-  const recent = samples.filter((sample) => now - sample.t <= 110);
-  if (recent.length < 2) return ZERO;
-  const first = recent[0];
-  const last = recent[recent.length - 1];
-  const dt = (last.t - first.t) / 1000;
-  if (dt <= 0.008) return ZERO;
-  const { vx, vy } = clampImpulse((last.x - first.x) / dt, (last.y - first.y) / dt);
+  const { vx, vy } = legacyVelocity(samples, now);
   return { vx, vy };
 }
 
@@ -108,7 +120,12 @@ function todayModel(record: StoredThrow): { vx: number; vy: number } {
   return sampleVelocity(gameSamples(record), record.up.t);
 }
 
-/** Online swipe limit in fields and release deadline in ms (src/online/main.ts). */
+/**
+ * Online limits of the **legacy** model: 0.5 fields of swipe or 250 ms
+ * (src/online/main.ts). The ball model asks for at least 2 fields / 400 ms —
+ * see `BALL_MIN_GESTURE` / `BALL_MIN_DEADLINE_MS` in `src/ball.ts`; with less
+ * run-up its capped force reaches no throw at all.
+ */
 const ONLINE_MAX_GESTURE = 0.5;
 const ONLINE_DEADLINE_MS = 250;
 
@@ -167,8 +184,7 @@ function regressionModel(record: StoredThrow): { vx: number; vy: number } {
   }
   if (stt <= 0) return ZERO;
   // per millisecond -> per second
-  const { vx, vy } = clampImpulse((stx / stt) * 1000, (sty / stt) * 1000);
-  return { vx, vy };
+  return { vx: (stx / stt) * 1000, vy: (sty / stt) * 1000 };
 }
 
 /** Highest speed over any 30 ms window of the whole swipe. */
@@ -195,8 +211,25 @@ function peakModel(record: StoredThrow): { vx: number; vy: number } {
   const dy = up.y - down.y;
   const length = Math.hypot(dx, dy);
   if (length <= 0) return ZERO;
-  const { vx, vy } = clampImpulse((dx / length) * peak, (dy / length) * peak);
-  return { vx, vy };
+  return { vx: (dx / length) * peak, vy: (dy / length) * peak };
+}
+
+/**
+ * The ball on the rubber band with the given settings, replayed from the same
+ * samples the game would have seen (`replayBall` from src/ball.ts).
+ */
+function ballModel(tauMs: number, aMax: number): Model {
+  return (record) => {
+    const up = record.up;
+    if (!up) return ZERO;
+    const { vx, vy } = replayBall(
+      gameSamples(record),
+      { x: fileOf(record.from) + 0.5, y: rankOf(record.from) + 0.5 },
+      up.t,
+      { tauMs, aMax },
+    );
+    return { vx, vy };
+  };
 }
 
 const MODELS: readonly { name: string; run: Model }[] = [
@@ -223,7 +256,13 @@ interface Landing {
 
 /** Runs a throw with the same options as the measurement page until the end. */
 function land(record: StoredThrow, model: Model): Landing {
-  const { vx, vy } = model(record);
+  const { vx: rawX, vy: rawY } = model(record);
+  // the models are unclamped; cap with the limit the throw was recorded with
+  const { vx, vy } = clampImpulse(
+    rawX,
+    rawY,
+    record.physics?.maxSpeed ?? FLING_MAX_SPEED,
+  );
   const flight = new Flight({
     from: record.from,
     vx,
@@ -436,6 +475,47 @@ for (const model of MODELS) {
   for (const key of CATEGORIES) console.log(tableRow(categoryLabel(key), buckets.get(key)!));
   console.log(tableRow('alle', total));
 }
+
+/* ------------------------------------------------------------------ *
+ * ball model: the same gestures over a grid of τ and aMax
+ * ------------------------------------------------------------------ */
+
+/** τ in ms and aMax in fields/s²; `Infinity` = no acceleration cap. */
+const TAU_GRID: readonly number[] = [20, 40, 60, 90];
+const AMAX_GRID: readonly number[] = [150, 300, 600, Infinity];
+
+function hitsFor(model: Model): string {
+  let hits = 0;
+  for (const record of targetThrows) {
+    const target = record.target as number;
+    if (target < 0 || target > 63) continue;
+    if (land(record, model).to === target) hits += 1;
+  }
+  const total = targetThrows.filter(
+    (record) => typeof record.target === 'number' && record.target >= 0 && record.target <= 63,
+  ).length;
+  return right(total === 0 ? '–' : pct(hits / total), 8);
+}
+
+console.log('');
+console.log(
+  `Ball-Modell aus denselben Gesten: Trefferquote (n = ${targetThrows.length} Ziel-Würfe)` +
+    ' – Startwerte sind 40 ms / 300',
+);
+console.log(
+  ['  ' + pad('τ \\ aMax', 10), ...AMAX_GRID.map((aMax) => right(Number.isFinite(aMax) ? String(aMax) : '∞', 8)), right('heute', 8)].join(
+    ' ',
+  ),
+);
+for (const tau of TAU_GRID) {
+  const cells = AMAX_GRID.map((aMax) => hitsFor(ballModel(tau, aMax)));
+  const marker = tau === BALL_DEFAULT_TAU_MS ? '*' : ' ';
+  console.log([`${marker} ${pad(`${tau} ms`, 9)}`, ...cells, hitsFor(todayModel)].join(' '));
+}
+console.log(
+  `  (heute = Legacy, Deckel wie aufgezeichnet; * = Standard-τ ${BALL_DEFAULT_TAU_MS} ms, ` +
+    `Standard-aMax ${BALL_DEFAULT_A_MAX})`,
+);
 
 /* ------------------------------------------------------------------ *
  * field size: same gestures, grouped by how big one field was on screen

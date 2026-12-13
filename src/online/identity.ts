@@ -9,6 +9,8 @@
 
 import { API_BASE } from './api';
 
+// The key keeps the old `arrowchess:` prefix on purpose — a rename would make
+// every player a new guest and lose their seat and room history.
 export const IDENTITY_KEY = 'arrowchess:identity';
 
 export interface Identity {

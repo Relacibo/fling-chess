@@ -11,11 +11,27 @@
 
 import '../style.css';
 import './measure.css';
+import {
+  BALL_A_MAX_MAX,
+  BALL_A_MAX_MIN,
+  BALL_A_MAX_STEPS,
+  BALL_DEFAULT_A_MAX,
+  BALL_DEFAULT_TAU_MS,
+  BALL_TAU_MAX,
+  BALL_TAU_MIN,
+  ballAMaxFromSlider,
+  ballAMaxToSlider,
+  createReleaseModel,
+  type ReleaseModel,
+  type ThrowModel,
+} from '../ball';
 import { fileOf, rankOf, type Color } from '../chess/engine';
+import { Band } from '../band';
 import { API_BASE } from '../online/api';
 import {
   Flight,
   FLING_MIN_KICK,
+  centerOf,
   clampImpulse,
   squareAtUnit,
   type FlightOutcome,
@@ -27,7 +43,7 @@ import {
  * mode with all switches (`?free=1`). They store separately.
  */
 const GUIDED = !new URLSearchParams(window.location.search).has('free');
-// The keys keep the old name: historischer Präfix, bleibt — renaming them would
+// The keys keep the old `arrowchess:` prefix on purpose — renaming them would
 // throw away recorded measurements.
 const STORE_KEY = GUIDED ? 'arrowchess:measure:guided' : 'arrowchess:measure';
 
@@ -36,56 +52,73 @@ interface Section {
   key: string;
   task: Task;
   count: number;
-  /** Board size for this part (1 = as on the online page). */
-  scale: number;
+  /** Board size for this part (1 = as on the online page); `mix` = a new
+   * size from `MIX_SCALES` for every throw. */
+  scale: number | 'mix';
   title: string;
   text: string;
 }
 
 /** The guided protocol, in this order. Changing it means a new `GUIDED_PROTOCOL`. */
-const GUIDED_PROTOCOL = 'guided-v1';
+// v2: speed cap MEASURE_MAX_SPEED instead of 16, and the two target parts
+// change the board size with every throw (how much does the board size shape a
+// throw?), instead of one part at 100 % and one at 70 %. Physics: the guided
+// test always throws with the *ball* model and its standard values (τ = 40 ms,
+// aMax = 300 fields/s²) — the free mode's model switch and sliders are off, so
+// every participant measures the same model. The raw samples are stored, so the
+// eval can still replay every other model from them.
+const GUIDED_PROTOCOL = 'guided-v2';
 const SECTIONS: readonly Section[] = [
   {
-    key: 'ziel-100',
+    key: 'ziel-mix-1',
     task: 'target',
     count: 30,
-    scale: 1,
-    title: 'Ziel',
-    text: 'Wirf die Dame auf das blau markierte Feld: anfassen, in Richtung Ziel wischen, loslassen. Wirf so, wie es sich natürlich anfühlt – daneben ist völlig okay.',
+    scale: 'mix',
+    title: 'Target',
+    text: 'Throw the queen onto the square marked in blue: grab it, swipe towards the target, let go. Throw the way it feels natural – missing is perfectly fine. The board keeps changing its size while you do it.',
   },
   {
     key: 'wiederholung',
     task: 'repeat',
     count: 16,
     scale: 1,
-    title: 'Wiederholung',
-    text: 'Zweimal acht Würfe auf dasselbe Ziel. Versuch, jedes Mal genau gleich zu werfen.',
+    title: 'Repeat',
+    text: 'Twice eight throws at the same target. Try to throw exactly the same way each time.',
   },
   {
-    key: 'ziel-70',
+    key: 'ziel-mix-2',
     task: 'target',
     count: 30,
-    scale: 0.7,
-    title: 'Ziel, kleineres Brett',
-    text: 'Wie im ersten Teil, nur ist das Brett jetzt kleiner.',
+    scale: 'mix',
+    title: 'Target, second round',
+    text: 'Once more like the first part – the board keeps changing its size.',
   },
   {
     key: 'absicht',
     task: 'intent',
     count: 15,
     scale: 1,
-    title: 'Absicht',
-    text: 'Kein Ziel mehr: wirf schwach, mittel oder stark, so wie es dasteht. Wie weit das ist, entscheidest du selbst.',
+    title: 'Intent',
+    text: 'No target any more: throw weak, medium or strong, as it says. How far that is, is up to you.',
   },
 ];
 const GUIDED_REPEAT = 8;
 /** Throws per block in the status line. */
 const BLOCK_SIZE = 30;
-/** How often a "Wiederholung" task repeats the same start/target pair. */
+/** How often a "repeat" task repeats the same start/target pair. */
 const REPEAT_COUNT = GUIDED ? GUIDED_REPEAT : 10;
+/**
+ * Speed cap of the measure page (squares per second). The game caps at
+ * FLING_MAX_SPEED = 16, which with this friction reaches only ~5 squares — far
+ * targets would be impossible and teach people to throw unnaturally. The raw
+ * samples are stored, so any cap can be re-simulated later.
+ */
+const MEASURE_MAX_SPEED = 32;
+/** Board sizes of the `mix` parts, each equally often (shuffled in rounds). */
+const MIX_SCALES = [0.6, 0.8, 1] as const;
 /** Friction of the online page — the eval script uses the same value. */
 const FRICTION = 0.1;
-/** Share of "Ziel" tasks that ask for a knight jump instead of a line. */
+/** Share of "target" tasks that ask for a knight jump instead of a line. */
 const KNIGHT_SHARE = 0.2;
 /** Restitution at the board edge when "Abprallen am Rand" is on (0 = off). */
 const WALL_BOUNCE = 0.6;
@@ -141,7 +174,15 @@ interface ThrowRecord {
   userAgent: string;
   liveModel: LiveModel;
   /** Physics the live throw used; absent in old records = no wall bounce. */
-  physics?: { wallBounce: number };
+  physics?: {
+    wallBounce: number;
+    maxSpeed?: number;
+    /** Release model of the live throw; absent in old records = legacy. */
+    model?: ThrowModel;
+    /** Ball model only: time constant τ in ms, acceleration cap in fields/s². */
+    tau?: number;
+    aMax?: number;
+  };
   /** Guided test only: protocol version and part. */
   protocol?: string;
   section?: string;
@@ -175,16 +216,42 @@ interface Gesture {
   samples: Sample[];
   boardPx: number;
   pointerType: string;
+  /** Release model of this gesture, built on pointerdown. */
+  model: ReleaseModel;
+  /** Ball settings the model was built with (stored with the throw). */
+  tau: number;
+  aMax: number;
+  /**
+   * `performance.now() − event.timeStamp` of this gesture: the model advances on
+   * the pointer clock, the animation frames use `performance.now()`.
+   */
+  skew: number;
 }
 
-const INTENT_NAME: Record<Intent, string> = { weak: 'schwach', medium: 'mittel', strong: 'stark' };
-const TASK_HINT: Record<Task, string> = {
-  target:
-    'Zufälliges Startfeld, Ziel 1–7 Felder entfernt (gerade oder diagonal) oder ein Springer-Sprung. Treffer = Mittelpunkt der Figur im Zielfeld. Es zählt nur das Tempo der letzten 0,11 s vor dem Loslassen; die Haltezeit ist egal. Heute reicht die Weite höchstens 5,25 Felder (6 und 7 sind unerreichbar, die Gesten zählen trotzdem).',
-  intent:
-    'Kein Ziel, mit Absicht: wirf so schwach, mittel oder stark, wie es dasteht – die Weite ist deine Sache. Gemessen wird, wie gleichmäßig du die drei Stufen triffst. Optional.',
-  repeat: `10× dasselbe Start/Ziel hintereinander – so sieht man die Streuung der Hand.`,
+const INTENT_NAME: Record<Intent, string> = { weak: 'weak', medium: 'medium', strong: 'strong' };
+/**
+ * The model the live throw uses right now (`ball` in the guided test, the free
+ * mode's switch otherwise).
+ */
+let throwModel: ThrowModel = 'ball';
+let ballTau = BALL_DEFAULT_TAU_MS;
+let ballAMax = BALL_DEFAULT_A_MAX;
+
+const TASK_HINT: Record<Task, () => string> = {
+  target: () =>
+    `Random start square, the target 1–7 squares away (straight or diagonal) or a knight jump. A hit means the centre of the piece ends up on the target square. The throw uses ${modelName()}; how long you hold does not matter. In the game the reach is at most 5.25 squares — here the cap is higher (32 squares/s), so 6 and 7 can be reached.`,
+  intent: () =>
+    'No target, on purpose: throw weak, medium or strong as it says – the distance is up to you. What is measured is how consistently you hit the three levels. Optional.',
+  repeat: () =>
+    `10× the same start/target in a row – that shows how much the hand scatters.`,
 };
+
+/** Human name of the active release model, for the task hints. */
+function modelName(): string {
+  return throwModel === 'ball'
+    ? `the ball model (rubber band, τ ${ballTau} ms, aMax ${Math.round(ballAMax)} squares/s²)`
+    : 'the legacy model (mouse speed of the last 0.11 s)';
+}
 
 const FILES = 'abcdefgh';
 const DIRECTIONS: readonly (readonly [number, number])[] = [
@@ -236,8 +303,8 @@ function distanceOf(from: number, to: number): number | 'knight' {
 
 const distanceLabel = (from: number, to: number): string => {
   const distance = distanceOf(from, to);
-  if (distance === 'knight') return 'Springer';
-  return `${distance} ${distance === 1 ? 'Feld' : 'Felder'}`;
+  if (distance === 'knight') return 'knight';
+  return `${distance} ${distance === 1 ? 'square' : 'squares'}`;
 };
 
 /** A random start/target pair: 80 % straight/diagonal, 20 % knight jumps. */
@@ -294,13 +361,24 @@ function readStore(): Store {
     if (!raw) return fresh;
     const parsed = JSON.parse(raw) as Partial<Store> | null;
     if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.throws)) return fresh;
+    const invite = typeof parsed.invite === 'string' && parsed.invite ? parsed.invite : undefined;
+    // A guided test started under an older protocol cannot go on under this
+    // one (other parts, other physics). Park it under its own key, so nothing
+    // is lost, and start over — keeping the invite.
+    const older = (parsed.throws as ThrowRecord[]).find(
+      (record) => record.protocol && record.protocol !== GUIDED_PROTOCOL,
+    )?.protocol;
+    if (GUIDED && older) {
+      window.localStorage.setItem(`${STORE_KEY}:${older}`, raw);
+      return { ...fresh, invite };
+    }
     return {
       version: 1,
       name: typeof parsed.name === 'string' ? parsed.name : '',
       created: typeof parsed.created === 'string' ? parsed.created : fresh.created,
       throws: parsed.throws as ThrowRecord[],
       guide: parsed.guide,
-      invite: typeof parsed.invite === 'string' && parsed.invite ? parsed.invite : undefined,
+      invite,
       uploaded: typeof parsed.uploaded === 'string' && parsed.uploaded ? parsed.uploaded : undefined,
     };
   } catch {
@@ -373,7 +451,7 @@ function lockName(input: HTMLInputElement): void {
   if (!fixedName) return;
   input.value = fixedName;
   input.readOnly = true;
-  input.title = 'Der Name ist in der Einladung festgelegt.';
+  input.title = 'The name is fixed by the invitation.';
   input.classList.add('locked');
 }
 
@@ -384,6 +462,7 @@ function lockName(input: HTMLInputElement): void {
 const boardEl = document.getElementById('board') as HTMLDivElement;
 boardEl.innerHTML = `
   <div class="squares"></div>
+  <svg class="overlay band-layer" viewBox="0 0 8 8" aria-hidden="true"></svg>
   <div class="pieces"></div>
   <svg class="overlay" viewBox="0 0 8 8" aria-hidden="true">
     <g class="measure-wallhits"></g>
@@ -395,12 +474,15 @@ const squaresEl = boardEl.querySelector<HTMLDivElement>('.squares')!;
 const piecesEl = boardEl.querySelector<HTMLDivElement>('.pieces')!;
 const restDot = boardEl.querySelector<SVGCircleElement>('.measure-rest')!;
 const wallHitsEl = boardEl.querySelector<SVGGElement>('.measure-wallhits')!;
+const bandLayer = boardEl.querySelector<SVGSVGElement>('svg.band-layer')!;
+/** Visible rubber band of the ball model (same drawing as the game boards). */
+const band = new Band(bandLayer);
 
 const WALL_NAME: Record<WallHit['wall'], string> = {
-  left: 'links',
-  right: 'rechts',
-  top: 'oben',
-  bottom: 'unten',
+  left: 'left',
+  right: 'right',
+  top: 'top',
+  bottom: 'bottom',
 };
 
 /** Removes the rest dot and the bounce marks of the last throw. */
@@ -432,8 +514,8 @@ function drawWallHits(hits: readonly WallHit[]): void {
 const wallHitsText = (hits: readonly WallHit[]): string =>
   hits.length === 0
     ? ''
-    : ` · ${hits.length}× Rand (${hits
-        .map((hit) => `${WALL_NAME[hit.wall]} bei ${squareName(squareAtUnit(Math.min(7.99, hit.x), Math.min(7.99, hit.y)) ?? 0)}, ${fmt(hit.speed, 1)} F/s`)
+    : ` · ${hits.length}× wall (${hits
+        .map((hit) => `${WALL_NAME[hit.wall]} at ${squareName(squareAtUnit(Math.min(7.99, hit.x), Math.min(7.99, hit.y)) ?? 0)}, ${fmt(hit.speed, 1)} sq/s`)
         .join('; ')})`;
 
 const squareEls: HTMLDivElement[] = [];
@@ -507,9 +589,9 @@ function applyScale(): void {
   const square = rect.width / 8;
   const dpr = window.devicePixelRatio || 1;
   squareInfoEl.textContent =
-    `Feld: ${Math.round(square)} px` +
-    (dpr !== 1 ? ` (${Math.round(square * dpr)} Geräte-px bei ${fmt(dpr)}× Zoom/DPI)` : '') +
-    ` · Brett: ${Math.round(rect.width)} px. Wird bei jedem Wurf mitgespeichert.`;
+    `Square: ${Math.round(square)} px` +
+    (dpr !== 1 ? ` (${Math.round(square * dpr)} device px at ${fmt(dpr)}× zoom/DPI)` : '') +
+    ` · board: ${Math.round(rect.width)} px. Stored with every throw.`;
 }
 
 scaleEl.addEventListener('input', () => {
@@ -521,6 +603,66 @@ scaleEl.addEventListener('input', () => {
     // private mode: just do not persist
   }
   applyScale();
+});
+
+const modelBlockEl = document.getElementById('modelBlock') as HTMLElement;
+const modelButtons = [...document.querySelectorAll<HTMLButtonElement>('#throwModels button')];
+const tauEl = document.getElementById('tau') as HTMLInputElement;
+const tauOutEl = document.getElementById('tauOut') as HTMLOutputElement;
+const tauRowEl = document.getElementById('tauRow') as HTMLElement;
+const aMaxEl = document.getElementById('aMax') as HTMLInputElement;
+const aMaxOutEl = document.getElementById('aMaxOut') as HTMLOutputElement;
+const aMaxRowEl = document.getElementById('aMaxRow') as HTMLElement;
+const modelInfoEl = document.getElementById('modelInfo') as HTMLElement;
+
+/** Paints the model switch and its two sliders (free mode only). */
+function paintModel(): void {
+  for (const button of modelButtons) {
+    button.classList.toggle('is-active', button.dataset.model === throwModel);
+  }
+  const ball = throwModel === 'ball';
+  tauEl.min = String(BALL_TAU_MIN);
+  tauEl.max = String(BALL_TAU_MAX);
+  tauEl.value = String(ballTau);
+  tauEl.disabled = !ball;
+  tauOutEl.textContent = `${ballTau} ms`;
+  tauRowEl.classList.toggle('is-off', !ball);
+  aMaxEl.min = '0';
+  aMaxEl.max = String(BALL_A_MAX_STEPS);
+  aMaxEl.step = '1';
+  aMaxEl.value = String(ballAMaxToSlider(ballAMax));
+  aMaxEl.disabled = !ball;
+  // logarithmic: every slider step is the same factor, so both 20 and 3000
+  // fields/s² are reachable with a fine grid in the useful range
+  aMaxOutEl.textContent = `${Math.round(ballAMax)} squares/s²`;
+  aMaxRowEl.classList.toggle('is-off', !ball);
+  modelInfoEl.textContent = ball
+    ? `Ball on a rubber band: ω = ${fmt(1000 / ballTau, 1)} 1/s, aMax ${Math.round(ballAMax)} squares/s². The piece follows the cursor with a delay; the throw uses the speed it has at release.`
+    : 'Legacy: a straight line through the mouse samples of the last 0.11 s (as before).';
+}
+
+for (const button of modelButtons) {
+  button.addEventListener('click', () => {
+    if (busy || gesture) return;
+    throwModel = button.dataset.model === 'legacy' ? 'legacy' : 'ball';
+    saveValue(MODEL_KEY, throwModel);
+    paintModel();
+  });
+}
+
+tauEl.addEventListener('input', () => {
+  if (busy || gesture) return;
+  ballTau = Math.min(BALL_TAU_MAX, Math.max(BALL_TAU_MIN, Number(tauEl.value)));
+  saveValue(TAU_KEY, String(ballTau));
+  paintModel();
+});
+
+aMaxEl.addEventListener('input', () => {
+  if (busy || gesture) return;
+  // the slider is logarithmic (see paintModel), the value is fields/s²
+  ballAMax = Math.round(ballAMaxFromSlider(Number(aMaxEl.value)));
+  saveValue(AMAX_KEY, String(ballAMax));
+  paintModel();
 });
 
 /* ------------------------------------------------------------------ *
@@ -575,27 +717,51 @@ function updateCursor(clientX: number, clientY: number): void {
 }
 
 /* ------------------------------------------------------------------ *
- * today's release model — exactly `sampleVelocity` from src/online/board.ts
+ * release model — where the piece is drawn and what a release does.
+ * The guided test always throws the ball with the standard values; the free
+ * mode can switch back to the legacy model and tune τ and aMax.
  * ------------------------------------------------------------------ */
 
-function sampleVelocity(
-  samples: readonly Sample[],
-  now: number,
-): { vx: number; vy: number; speed: number } {
-  const newest = samples.at(-1);
-  if (!newest || now - newest.t > 80) return { vx: 0, vy: 0, speed: 0 };
-  const recent = samples.filter((sample) => now - sample.t <= 110);
-  if (recent.length < 2) return { vx: 0, vy: 0, speed: 0 };
-  const first = recent[0];
-  const last = recent[recent.length - 1];
-  const dt = (last.t - first.t) / 1000;
-  if (dt <= 0.008) return { vx: 0, vy: 0, speed: 0 };
-  return clampImpulse((last.x - first.x) / dt, (last.y - first.y) / dt);
+const MODEL_KEY = 'arrowchess:measure:model';
+const TAU_KEY = 'arrowchess:measure:tau';
+const AMAX_KEY = 'arrowchess:measure:amax';
+
+function storedNumber(key: string, min: number, max: number, fallback: number): number {
+  try {
+    const value = Number(window.localStorage.getItem(key));
+    if (Number.isFinite(value) && value >= min && value <= max) return value;
+  } catch {
+    // private mode / blocked storage: use the default
+  }
+  return fallback;
 }
 
-/** The samples the game would have seen: the down point and every dispatched event. */
-const gameSamples = (samples: readonly Sample[]): Sample[] =>
-  samples.filter((sample, index) => index === 0 || sample.f === 1);
+function saveValue(key: string, value: string): void {
+  try {
+    window.localStorage.setItem(key, value);
+  } catch {
+    // private mode / blocked storage: just do not persist
+  }
+}
+
+/** Reads the free mode's model settings; the guided test pins ball + defaults. */
+function readModelSettings(): void {
+  if (GUIDED) {
+    throwModel = 'ball';
+    ballTau = BALL_DEFAULT_TAU_MS;
+    ballAMax = BALL_DEFAULT_A_MAX;
+    return;
+  }
+  let stored: string | null = null;
+  try {
+    stored = window.localStorage.getItem(MODEL_KEY);
+  } catch {
+    stored = null;
+  }
+  throwModel = stored === 'legacy' ? 'legacy' : 'ball';
+  ballTau = storedNumber(TAU_KEY, BALL_TAU_MIN, BALL_TAU_MAX, BALL_DEFAULT_TAU_MS);
+  ballAMax = storedNumber(AMAX_KEY, BALL_A_MAX_MIN, BALL_A_MAX_MAX, BALL_DEFAULT_A_MAX);
+}
 
 /* ------------------------------------------------------------------ *
  * task state
@@ -608,7 +774,23 @@ let repeatDone = 0;
 let busy = false;
 let gesture: Gesture | null = null;
 
+/** Remaining sizes of the current round of `MIX_SCALES`. */
+let mixBag: number[] = [];
+
+/** The next board size of a `mix` part: every size once per round, shuffled. */
+function nextMixScale(): number {
+  if (mixBag.length === 0) {
+    mixBag = [...MIX_SCALES];
+    for (let i = mixBag.length - 1; i > 0; i -= 1) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [mixBag[i], mixBag[j]] = [mixBag[j], mixBag[i]];
+    }
+  }
+  return mixBag.pop() ?? 1;
+}
+
 function prepareNext(): void {
+  if (GUIDED && SECTIONS[guide().section]?.scale === 'mix') setScale(nextMixScale());
   if (task === 'target') {
     const pair = randomPair();
     current = { task, from: pair.from, target: pair.target, intent: null };
@@ -632,12 +814,12 @@ function prepareNext(): void {
 
 function taskLabel(): string {
   const { from, target, intent } = current;
-  if (current.task === 'intent') return `Absicht: ${INTENT_NAME[intent ?? 'medium']}`;
+  if (current.task === 'intent') return `Intent: ${INTENT_NAME[intent ?? 'medium']}`;
   if (current.task === 'repeat') {
     const attempt = Math.min(repeatDone + 1, REPEAT_COUNT);
-    return `Wiederholung ${attempt}/${REPEAT_COUNT}: ${squareName(from)} → ${squareName(target ?? from)} (${distanceLabel(from, target ?? from)})`;
+    return `Repeat ${attempt}/${REPEAT_COUNT}: ${squareName(from)} → ${squareName(target ?? from)} (${distanceLabel(from, target ?? from)})`;
   }
-  return `Ziel: ${squareName(from)} → ${squareName(target ?? from)} (${distanceLabel(from, target ?? from)})`;
+  return `Target: ${squareName(from)} → ${squareName(target ?? from)} (${distanceLabel(from, target ?? from)})`;
 }
 
 function paintBoard(): void {
@@ -646,7 +828,7 @@ function paintBoard(): void {
   if (current.target !== null) squareEls[current.target].classList.add('target');
   placeOn(pieceEl, current.from);
   taskTextEl.textContent = taskLabel();
-  taskHintEl.textContent = TASK_HINT[task];
+  taskHintEl.textContent = TASK_HINT[task]();
   for (const button of taskButtons) button.classList.toggle('is-active', button.dataset.task === task);
   if (GUIDED && guide().started) paintGuide();
 }
@@ -659,13 +841,13 @@ const DIST_COLUMNS: readonly (number | 'knight')[] = [1, 2, 3, 4, 5, 6, 7, 'knig
 const distCells = new Map<string, { count: HTMLElement; rate: HTMLElement }>();
 
 function buildDistTable(): void {
-  const header = DIST_COLUMNS.map((column) => `<th>${column === 'knight' ? 'Spr' : column}</th>`);
+  const header = DIST_COLUMNS.map((column) => `<th>${column === 'knight' ? 'Kn' : column}</th>`);
   const cells = DIST_COLUMNS.map(() => '<td>–</td>');
   distTableEl.innerHTML = `
-    <thead><tr><th>Distanz</th>${header.join('')}</tr></thead>
+    <thead><tr><th>Distance</th>${header.join('')}</tr></thead>
     <tbody>
       <tr><th>n</th>${cells.join('')}</tr>
-      <tr><th>Treffer</th>${cells.join('')}</tr>
+      <tr><th>Hits</th>${cells.join('')}</tr>
     </tbody>
   `;
   const rows = [...distTableEl.querySelectorAll('tbody tr')];
@@ -711,12 +893,12 @@ function paintStats(): void {
   const counts: Record<Task, number> = { target: 0, intent: 0, repeat: 0 };
   for (const record of store.throws) if (record.task in counts) counts[record.task] += 1;
   const parts = [
-    `${total} Würfe gespeichert`,
-    `${counts.target} Ziel`,
-    `${counts.intent} Absicht`,
-    `${counts.repeat} Wiederholung`,
+    `${total} throws saved`,
+    `${counts.target} target`,
+    `${counts.intent} intent`,
+    `${counts.repeat} repeat`,
   ];
-  storeInfoEl.textContent = `${parts.join(' · ')} – gespeichert unter ${STORE_KEY}`;
+  storeInfoEl.textContent = `${parts.join(' · ')} – stored under ${STORE_KEY}`;
 }
 
 /** A hit farther than this from the target center counts as "knapp" (shown amber). */
@@ -736,8 +918,9 @@ function gestureText(g: Gesture, up: Sample, speed: number): string {
   }
   const last = g.samples[g.samples.length - 1];
   const still = up.t - last.t;
-  const stillNote = still > 80 ? ` · vor dem Loslassen ${fmt(still / 1000)} s still → Tempo 0` : '';
-  return `Halten ${fmt((up.t - g.down.t) / 1000)} s · Wischweg ${fmt(path, 1)} F · Tempo ${fmt(speed, 1)} F/s${stillNote}`;
+  const stillNote =
+    still > 80 ? ` · still for ${fmt(still / 1000)} s before release → speed 0` : '';
+  return `Hold ${fmt((up.t - g.down.t) / 1000)} s · swipe path ${fmt(path, 1)} sq · speed ${fmt(speed, 1)} sq/s${stillNote}`;
 }
 
 function reportResult(
@@ -747,28 +930,28 @@ function reportResult(
   restSquare: number | null,
   off: number | null,
 ): void {
-  const sp = `${fmt(speed, 1)} Felder/s`;
-  const where = restSquare === null ? 'außerhalb' : squareName(restSquare);
+  const sp = `${fmt(speed, 1)} squares/s`;
+  const where = restSquare === null ? 'off board' : squareName(restSquare);
   lastResultEl.dataset.state = 'idle';
   if (job.task === 'intent') {
-    lastResultEl.textContent = `Absicht ${INTENT_NAME[job.intent ?? 'medium']} – ${sp}`;
+    lastResultEl.textContent = `Intent ${INTENT_NAME[job.intent ?? 'medium']} – ${sp}`;
     return;
   }
   if (speed < FLING_MIN_KICK) {
     lastResultEl.dataset.state = 'miss';
-    lastResultEl.textContent = `zu schwach (${sp}) – gespeichert`;
+    lastResultEl.textContent = `too weak (${sp}) – saved`;
     return;
   }
-  const offText = off === null ? '' : `, ${fmt(off)} F von der Mitte`;
+  const offText = off === null ? '' : `, ${fmt(off)} sq from the centre`;
   if (job.target !== null && outcome.kind === 'move' && outcome.to === job.target) {
     const close = off !== null && off > CLOSE_CALL;
     lastResultEl.dataset.state = close ? 'close' : 'hit';
-    lastResultEl.textContent = `${close ? 'knapp getroffen' : 'Treffer'} (${squareName(job.target)}${offText}) – ${sp}`;
+    lastResultEl.textContent = `${close ? 'close call' : 'hit'} (${squareName(job.target)}${offText}) – ${sp}`;
     return;
   }
   lastResultEl.dataset.state = 'miss';
-  const missOff = off === null ? '' : `, ${fmt(off)} F vom Ziel`;
-  lastResultEl.textContent = `daneben (${where}${missOff}) – ${sp} – gespeichert`;
+  const missOff = off === null ? '' : `, ${fmt(off)} sq off target`;
+  lastResultEl.textContent = `miss (${where}${missOff}) – ${sp} – saved`;
 }
 
 /* ------------------------------------------------------------------ *
@@ -816,14 +999,46 @@ function flyThrow(
   requestAnimationFrame(tick);
 }
 
+/**
+ * Releases slower than this (squares per second) are no throw attempt: the
+ * piece was held still and let go. Recording them would store a "miss" that
+ * nobody threw. Far below `FLING_MIN_KICK`, so slow short throws still count.
+ * Applies to both models — with the ball, holding still means ~0 by itself.
+ */
+const NO_THROW_SPEED = 0.5;
+
+/** Puts the piece back without recording anything; the same task repeats. */
+function discardGesture(g: Gesture, message: string): void {
+  gesture = null;
+  stopHeldLoop();
+  band.hide();
+  pieceEl.classList.remove('ghost', 'is-held');
+  placeOn(pieceEl, g.job.from);
+  squareEls[g.job.from].classList.remove('origin');
+  lastResultEl.dataset.state = 'idle';
+  lastResultEl.textContent = message;
+}
+
 function finishThrow(g: Gesture, up: Sample): void {
-  // like the game: one sample per dispatched pointermove, plus the down point
-  const { vx, vy, speed } = sampleVelocity(gameSamples(g.samples), up.t);
-  const impulse = clampImpulse(vx, vy);
+  // the model turns the gesture into an impulse; both models are unclamped, the
+  // measure page allows more than the game (MEASURE_MAX_SPEED)
+  const raw = g.model.release(up.t);
+  const { vx, vy, speed } = clampImpulse(raw.vx, raw.vy, MEASURE_MAX_SPEED);
+  stopHeldLoop();
+  // the band disappears with the release, not on the next frame
+  band.hide();
+  if (speed < NO_THROW_SPEED) {
+    discardGesture(g, 'no throw detected – grab, swipe and let go while moving');
+    return;
+  }
+  const impulse = { vx, vy, speed };
   const job = g.job;
   busy = true;
   gesture = null;
   pieceEl.classList.remove('ghost', 'is-held');
+  // the throw starts on the start square (protocol unchanged), the ball may
+  // have been drawn somewhere else while held
+  placeOn(pieceEl, job.from);
   squareEls[job.from].classList.remove('origin');
 
   const record: ThrowRecord = {
@@ -842,7 +1057,12 @@ function finishThrow(g: Gesture, up: Sample): void {
     dpr: window.devicePixelRatio,
     userAgent: navigator.userAgent,
     liveModel: { vx: impulse.vx, vy: impulse.vy, restX: 0, restY: 0, hit: false },
-    physics: { wallBounce: wallBounce() },
+    physics: {
+      wallBounce: wallBounce(),
+      maxSpeed: MEASURE_MAX_SPEED,
+      model: g.model.kind,
+      ...(g.model.kind === 'ball' ? { tau: g.tau, aMax: g.aMax } : {}),
+    },
   };
   if (job.intent) record.intent = job.intent;
   if (GUIDED) {
@@ -891,6 +1111,41 @@ function finishThrow(g: Gesture, up: Sample): void {
 }
 
 /* ------------------------------------------------------------------ *
+ * ball frames: the simulation keeps running while the cursor stands still
+ * ------------------------------------------------------------------ */
+
+/** Frames for the ball model while a gesture is active. */
+let heldRaf = 0;
+
+/**
+ * The ball lags the cursor and has to settle when the pointer rests, so its
+ * simulation runs per animation frame. The held piece is drawn at the ball
+ * position (not at the cursor) — that is the swing you see.
+ */
+function startHeldLoop(): void {
+  const active = gesture;
+  if (heldRaf || !active || active.model.kind !== 'ball') return;
+  const tick = (): void => {
+    heldRaf = 0;
+    const held = gesture;
+    if (!held || busy) return;
+    held.model.advance(performance.now() - held.skew);
+    const position = held.model.position;
+    placeAt(pieceEl, position.x, position.y);
+    band.update(held.model, MEASURE_MAX_SPEED);
+    heldRaf = requestAnimationFrame(tick);
+  };
+  heldRaf = requestAnimationFrame(tick);
+}
+
+function stopHeldLoop(): void {
+  if (heldRaf) {
+    cancelAnimationFrame(heldRaf);
+    heldRaf = 0;
+  }
+}
+
+/* ------------------------------------------------------------------ *
  * pointer handling
  * ------------------------------------------------------------------ */
 
@@ -903,6 +1158,10 @@ boardEl.addEventListener('pointerdown', (event) => {
   event.preventDefault();
 
   const down: Sample = { t: event.timeStamp, x, y };
+  const tau = ballTau;
+  const aMax = ballAMax;
+  const model = createReleaseModel(throwModel, { tauMs: tau, aMax });
+  model.grab(down.t, centerOf(current.from), { x: down.x, y: down.y });
   gesture = {
     pointerId: event.pointerId,
     job: { ...current },
@@ -910,6 +1169,10 @@ boardEl.addEventListener('pointerdown', (event) => {
     samples: [down],
     boardPx: rect.width,
     pointerType: event.pointerType,
+    model,
+    tau,
+    aMax,
+    skew: performance.now() - down.t,
   };
   try {
     boardEl.setPointerCapture(event.pointerId);
@@ -919,6 +1182,7 @@ boardEl.addEventListener('pointerdown', (event) => {
   pieceEl.classList.add('ghost', 'is-held');
   squareEls[current.from].classList.add('origin');
   clearMarks();
+  startHeldLoop();
   updateCursor(event.clientX, event.clientY);
 });
 
@@ -931,9 +1195,14 @@ boardEl.addEventListener('pointermove', (event) => {
   batch.forEach((sample, index) => {
     const { x, y } = boardUnits(sample.clientX, sample.clientY);
     // the last coalesced sample is the dispatched event: mark it so the eval
-    // can replay exactly what the game (one sample per pointermove) sees
-    if (index === batch.length - 1) active.samples.push({ t: sample.timeStamp, x, y, f: 1 });
-    else active.samples.push({ t: sample.timeStamp, x, y });
+    // can replay exactly what the game (one sample per pointermove) sees, and
+    // feed only that one to the model — it is what the game would get
+    if (index === batch.length - 1) {
+      active.samples.push({ t: sample.timeStamp, x, y, f: 1 });
+      active.model.pull(sample.timeStamp, { x, y });
+    } else {
+      active.samples.push({ t: sample.timeStamp, x, y });
+    }
   });
 });
 
@@ -946,11 +1215,7 @@ boardEl.addEventListener('pointerup', (event) => {
 
   if (active.samples.length < 2) {
     // a click without any movement is no throw attempt: discard it
-    gesture = null;
-    pieceEl.classList.remove('ghost', 'is-held');
-    squareEls[current.from].classList.remove('origin');
-    lastResultEl.dataset.state = 'idle';
-    lastResultEl.textContent = 'kein Wurf – bitte ziehen';
+    discardGesture(active, 'no throw – please drag');
     updateCursor(event.clientX, event.clientY);
     return;
   }
@@ -961,10 +1226,15 @@ boardEl.addEventListener('pointerup', (event) => {
 boardEl.addEventListener('pointercancel', () => {
   const active = gesture;
   gesture = null;
+  stopHeldLoop();
+  band.hide();
   pieceEl.classList.remove('ghost', 'is-held');
-  if (active) squareEls[active.job.from].classList.remove('origin');
+  if (active) {
+    squareEls[active.job.from].classList.remove('origin');
+    placeOn(pieceEl, active.job.from);
+  }
   lastResultEl.dataset.state = 'idle';
-  lastResultEl.textContent = 'abgebrochen';
+  lastResultEl.textContent = 'cancelled';
   updateCursor(lastPointer.x, lastPointer.y);
 });
 
@@ -987,7 +1257,7 @@ for (const button of taskButtons) {
     repeatPair = null;
     repeatDone = 0;
     lastResultEl.dataset.state = 'idle';
-    lastResultEl.textContent = 'bereit';
+    lastResultEl.textContent = 'ready';
     prepareNext();
   });
 }
@@ -1003,18 +1273,18 @@ undoEl.addEventListener('click', () => {
   save();
   if (removed.task === 'repeat' && repeatDone > 0) repeatDone -= 1;
   lastResultEl.dataset.state = 'idle';
-  lastResultEl.textContent = 'letzter Wurf verworfen';
+  lastResultEl.textContent = 'last throw discarded';
   paintStats();
 });
 
 clearEl.addEventListener('click', () => {
-  if (!window.confirm('Alle gespeicherten Würfe löschen?')) return;
+  if (!window.confirm('Delete all saved throws?')) return;
   store.throws = [];
   store.uploaded = undefined;
   store.created = new Date().toISOString();
   save();
   lastResultEl.dataset.state = 'idle';
-  lastResultEl.textContent = 'alles gelöscht';
+  lastResultEl.textContent = 'everything deleted';
   paintStats();
 });
 
@@ -1026,11 +1296,11 @@ function localDate(): string {
 }
 
 function exportName(): string {
-  const slug = (store.name.trim() || 'ohne-name')
+  const slug = (store.name.trim() || 'no-name')
     .toLowerCase()
     .replace(/[^a-z0-9._-]+/g, '-')
     .replace(/^-+|-+$/g, '');
-  return `measure-${GUIDED ? 'test-' : ''}${slug || 'ohne-name'}-${localDate()}.json`;
+  return `measure-${GUIDED ? 'test-' : ''}${slug || 'no-name'}-${localDate()}.json`;
 }
 
 /** What the export contains — and exactly what the upload sends. */
@@ -1047,7 +1317,7 @@ function exportThrows(): void {
   link.click();
   window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   lastResultEl.dataset.state = 'idle';
-  lastResultEl.textContent = `${store.throws.length} Würfe exportiert`;
+  lastResultEl.textContent = `${store.throws.length} throws exported`;
 }
 
 exportEl.addEventListener('click', exportThrows);
@@ -1065,6 +1335,7 @@ const guideBarEl = document.getElementById('guideBar') as HTMLElement;
 const guideScreenEl = document.getElementById('guideScreen') as HTMLElement;
 const guidePlayEl = document.getElementById('guidePlay') as HTMLElement;
 const guideResultEl = document.getElementById('guideResult') as HTMLElement;
+const guideResetEl = document.getElementById('guideReset') as HTMLButtonElement;
 
 function guide(): { section: number; started: boolean } {
   if (!store.guide) store.guide = { section: 0, started: false };
@@ -1089,9 +1360,9 @@ function paintGuide(): void {
   const total = Math.min(TOTAL, store.throws.length);
   guideBarEl.style.width = `${(total / TOTAL) * 100}%`;
   if (!section) return;
-  guidePartEl.textContent = `Teil ${index + 1} von ${SECTIONS.length}: ${section.title}`;
+  guidePartEl.textContent = `Part ${index + 1} of ${SECTIONS.length}: ${section.title}`;
   guideTextEl.textContent = section.text;
-  guideCountEl.textContent = `Wurf ${Math.min(done + 1, section.count)} von ${section.count}`;
+  guideCountEl.textContent = `Throw ${Math.min(done + 1, section.count)} of ${section.count}`;
   const { from, target, intent } = current;
   if (current.task === 'intent') {
     guideTaskEl.textContent = INTENT_NAME[intent ?? 'medium'];
@@ -1126,14 +1397,15 @@ function showScreen(html: string, button: string | null, onClick?: () => void): 
 function startSection(): void {
   const section = SECTIONS[guide().section];
   if (!section) return;
+  guideResetEl.hidden = false;
   task = section.task;
   repeatPair = null;
   repeatDone = 0;
-  setScale(section.scale);
+  if (section.scale !== 'mix') setScale(section.scale);
   guideScreenEl.hidden = true;
   guidePlayEl.hidden = false;
   lastResultEl.dataset.state = 'idle';
-  lastResultEl.textContent = 'bereit';
+  lastResultEl.textContent = 'ready';
   gestureInfoEl.textContent = '';
   prepareNext();
   paintGuide();
@@ -1141,14 +1413,41 @@ function startSection(): void {
   updateCursor(lastPointer.x, lastPointer.y);
 }
 
+/**
+ * Clears the guided test and starts over at the intro: throws, progress and the
+ * upload note go, the invite (and the name from it) stay.
+ */
+function resetTest(): void {
+  // a running gesture or throw would write into the cleared store on landing
+  if (gesture || pieceEl.classList.contains('airborne')) return;
+  const made = store.throws.length;
+  if (made > 0 && !window.confirm(`Delete all ${made} throws of this test and start over?`)) {
+    return;
+  }
+  store.throws = [];
+  store.guide = { section: 0, started: false };
+  store.uploaded = undefined;
+  store.created = new Date().toISOString();
+  repeatPair = null;
+  repeatDone = 0;
+  clearMarks();
+  lastResultEl.dataset.state = 'idle';
+  lastResultEl.textContent = 'ready';
+  gestureInfoEl.textContent = '';
+  save();
+  paintGuide();
+  paintStats();
+  showIntro();
+}
+
 function showEnd(): void {
   const invited = Boolean(store.invite);
   showScreen(
-    `<h2>Fertig – danke!</h2>
-     <p>Du hast ${store.throws.length} Würfe gemacht. ${
+    `<h2>Done – thank you!</h2>
+     <p>You made ${store.throws.length} throws. ${
        invited
-         ? 'Am Ende lädst du das Ergebnis mit einem Klick hoch.'
-         : 'Lade die Datei herunter und schick sie an die Person, von der du den Link hast.'
+         ? 'At the end you upload the result with one click.'
+         : 'Download the file and send it to the person you got the link from.'
      }</p>
      <p class="guide-upload" id="uploadState" hidden></p>`,
     null,
@@ -1158,7 +1457,7 @@ function showEnd(): void {
   // the download is the only way without an invite, and the fallback after an
   // upload error — so it always exists, just hidden while the button is enough
   const download = screenButton(
-    'Datei herunterladen',
+    'Download file',
     invited ? 'guide-link' : 'guide-button',
     exportThrows,
   );
@@ -1168,43 +1467,32 @@ function showEnd(): void {
     download.hidden = false;
     stateEl.hidden = false;
     stateEl.dataset.state = 'ok';
-    stateEl.textContent = `Bereits hochgeladen (${store.uploaded}).`;
+    stateEl.textContent = `Already uploaded (${store.uploaded}).`;
   } else if (invited) {
-    const upload = screenButton('Ergebnis hochladen', 'guide-button', () => {
+    const upload = screenButton('Upload result', 'guide-button', () => {
       void uploadThrows(upload, download, stateEl);
     });
     guideScreenEl.append(upload);
   }
   guideScreenEl.append(download);
-
-  const again = screenButton('Test neu starten (löscht deine Würfe)', 'guide-link', () => {
-    if (!window.confirm('Alle Würfe dieses Tests löschen und neu anfangen?')) return;
-    store.throws = [];
-    store.guide = { section: 0, started: false };
-    store.uploaded = undefined;
-    store.created = new Date().toISOString();
-    save();
-    showIntro();
-  });
-  guideScreenEl.append(again);
 }
 
 /** Turns a failed upload into a sentence the test person understands. */
 function uploadProblem(status: number, detail?: string): string {
-  if (status === 401) return 'Einladungslink ungültig oder abgelaufen.';
-  if (status === 403) return 'Dieser Einladungslink ist nicht mehr gültig (zurückgezogen oder abgelaufen).';
-  if (status === 413) return 'Die Datei ist zu groß für den Server.';
-  if (status === 429) return 'Für diesen Link sind schon genug Ergebnisse hochgeladen.';
-  if (status === 503) return 'Der Server nimmt gerade keine Messungen an.';
-  if (status >= 500) return `Der Server hatte ein Problem (${status}).`;
-  if (detail) return `Der Upload wurde abgelehnt (${status}): ${detail}`;
-  return `Der Upload wurde abgelehnt (${status}).`;
+  if (status === 401) return 'The invite link is invalid or has expired.';
+  if (status === 403) return 'This invite link is no longer valid (withdrawn or expired).';
+  if (status === 413) return 'The file is too large for the server.';
+  if (status === 429) return 'Enough results have already been uploaded for this link.';
+  if (status === 503) return 'The server is not accepting measurements right now.';
+  if (status >= 500) return `The server had a problem (${status}).`;
+  if (detail) return `The upload was rejected (${status}): ${detail}`;
+  return `The upload was rejected (${status}).`;
 }
 
 /**
  * Sends the same payload as `exportThrows` to `POST /api/measurements`, with
  * the invite from the link. On success the file name is remembered, so a reload
- * shows "Bereits hochgeladen" instead of uploading twice.
+ * shows "Already uploaded" instead of uploading twice.
  */
 async function uploadThrows(
   button: HTMLButtonElement,
@@ -1214,7 +1502,7 @@ async function uploadThrows(
   const invite = store.invite;
   if (!invite) return;
   button.disabled = true;
-  button.textContent = 'wird hochgeladen …';
+  button.textContent = 'uploading …';
   stateEl.hidden = true;
   stateEl.dataset.state = 'idle';
   stateEl.textContent = '';
@@ -1238,20 +1526,20 @@ async function uploadThrows(
       download.hidden = false;
       stateEl.hidden = false;
       stateEl.dataset.state = 'ok';
-      stateEl.textContent = 'Hochgeladen – danke!';
+      stateEl.textContent = 'Uploaded – thank you!';
       return;
     }
     problem = uploadProblem(response.status, answer?.error);
   } catch {
-    problem = 'Keine Verbindung zum Server.';
+    problem = 'No connection to the server.';
   }
 
   button.disabled = false;
-  button.textContent = 'Ergebnis hochladen';
+  button.textContent = 'Upload result';
   download.hidden = false;
   stateEl.hidden = false;
   stateEl.dataset.state = 'miss';
-  stateEl.textContent = `${problem} Du kannst die Datei stattdessen herunterladen und schicken.`;
+  stateEl.textContent = `${problem} You can download the file instead and send it.`;
 }
 
 /** After each throw: next part or the end? Returns true when a screen is shown. */
@@ -1270,10 +1558,10 @@ function afterGuidedThrow(): boolean {
   }
   clearMarks();
   showScreen(
-    `<h2>Teil ${state.section} geschafft</h2>
-     <p>Als Nächstes: <b>${next.title}</b> (${next.count} Würfe).</p>
+    `<h2>Part ${state.section} done</h2>
+     <p>Next up: <b>${next.title}</b> (${next.count} throws).</p>
      <p>${next.text}</p>`,
-    'Weiter',
+    'Continue',
     startSection,
   );
   return true;
@@ -1281,22 +1569,24 @@ function afterGuidedThrow(): boolean {
 
 function showIntro(): void {
   const invited = Boolean(store.invite);
+  // nothing to reset yet: the button only appears once the test runs
+  guideResetEl.hidden = true;
   showScreen(
-    `<h2>Wurf-Test</h2>
-     <p>Hier wird gemessen, wie Menschen eine Schachfigur werfen – damit sich das Werfen im
-     Spiel natürlicher anfühlt. Du wirfst eine Dame mit der Maus auf markierte Felder.</p>
-     <p>Es gibt ${SECTIONS.length} kurze Teile, zusammen ${TOTAL} Würfe, etwa 10 Minuten.
+    `<h2>Throw test</h2>
+     <p>This measures how people throw a chess piece – so that throwing in the
+     game feels more natural. You throw a queen with the mouse onto marked squares.</p>
+     <p>There are ${SECTIONS.length} short parts, ${TOTAL} throws in total, about 10 minutes.
      ${
        invited
-         ? 'Am Ende lädst du das Ergebnis mit einem Klick hoch.'
-         : 'Am Ende lädst du eine Datei herunter und schickst sie zurück.'
+         ? 'At the end you upload the result with one click.'
+         : 'At the end you download a file and send it back.'
      }</p>
-     <p class="guide-small">Gespeichert werden nur die Mausbewegungen auf dem Brett, die
-     Brettgröße und der Browser – keine persönlichen Daten außer dem Namen, falls du einen
-     angibst. Der Fortschritt bleibt im Browser, du kannst also neu laden.</p>
-     <label class="guide-name"><span>${fixedName ? 'Name (aus der Einladung)' : 'Name (optional)'}</span>
+     <p class="guide-small">Only the mouse movements on the board, the board size and the
+     browser are stored – no personal data apart from the name, if you give one.
+     The progress stays in the browser, so you can reload.</p>
+     <label class="guide-name"><span>${fixedName ? 'Name (from the invite)' : 'Name (optional)'}</span>
        <input type="text" id="guideName" autocomplete="off" spellcheck="false" /></label>`,
-    'Los geht’s',
+    'Start',
     () => {
       guide().started = true;
       save();
@@ -1319,6 +1609,8 @@ function showIntro(): void {
 buildDistTable();
 nameInput.value = store.name;
 lockName(nameInput);
+readModelSettings();
+paintModel();
 applyScale();
 prepareNext();
 
@@ -1327,8 +1619,12 @@ if (GUIDED) {
   guideEl.hidden = false;
   // the result lines live in the guide column in this mode
   guideResultEl.append(lastResultEl, gestureInfoEl);
+  guideResetEl.addEventListener('click', resetTest);
   scaleEl.disabled = true;
   bounceEl.checked = true;
+  // the guided test measures the ball with the standard values: no switch, no
+  // sliders (see GUIDED_PROTOCOL)
+  modelBlockEl.hidden = true;
   const state = guide();
   if (!state.started) showIntro();
   else if (!SECTIONS[state.section]) showEnd();

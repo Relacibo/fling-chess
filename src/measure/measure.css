@@ -354,3 +354,13 @@ input.locked {
   opacity: 0.7;
   cursor: not-allowed;
 }
+
+/* reset link at the bottom of the guide column */
+.guide-foot {
+  margin-top: auto;
+  padding-top: 0.4rem;
+}
+
+.guide-foot .guide-link {
+  margin-top: 0;
+}

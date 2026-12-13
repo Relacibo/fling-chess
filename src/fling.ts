@@ -129,16 +129,20 @@ export function segmentsCross(
 export const decelerationOf = (friction: number): number =>
   FLING_DECEL_BASE + FLING_FRICTION_GAIN * friction;
 
-/** Caps an impulse at FLING_MAX_SPEED and returns the resulting speed. */
+/**
+ * Caps an impulse at `max` (default FLING_MAX_SPEED) and returns the resulting
+ * speed. The measure page passes a higher cap, so far targets are reachable.
+ */
 export function clampImpulse(
   vx: number,
   vy: number,
+  max: number = FLING_MAX_SPEED,
 ): { vx: number; vy: number; speed: number } {
   let speed = speedOf(vx, vy);
-  if (speed > FLING_MAX_SPEED) {
-    vx = (vx / speed) * FLING_MAX_SPEED;
-    vy = (vy / speed) * FLING_MAX_SPEED;
-    speed = FLING_MAX_SPEED;
+  if (speed > max) {
+    vx = (vx / speed) * max;
+    vy = (vy / speed) * max;
+    speed = max;
   }
   return { vx, vy, speed };
 }

@@ -11,6 +11,7 @@
     "typecheck": "tsc --noEmit",
     "perft": "esbuild scripts/perft.ts --bundle --platform=node --format=cjs --outfile=/tmp/fling-chess-perft.cjs --log-level=warning && node /tmp/fling-chess-perft.cjs",
     "flights": "esbuild scripts/flights-check.ts --bundle --platform=node --format=cjs --outfile=/tmp/fling-chess-flights.cjs --log-level=warning && node /tmp/fling-chess-flights.cjs",
+    "ball": "esbuild scripts/ball-check.ts --bundle --platform=node --format=cjs --outfile=/tmp/fling-chess-ball.cjs --log-level=warning && node /tmp/fling-chess-ball.cjs",
     "measure:eval": "esbuild scripts/measure-eval.ts --bundle --platform=node --format=cjs --outfile=/tmp/fling-chess-measure-eval.cjs --log-level=warning && node /tmp/fling-chess-measure-eval.cjs",
     "flights:gen": "esbuild scripts/flights-gen.ts --bundle --platform=node --format=esm --outfile=/tmp/fling-chess-flights-gen.mjs --log-level=warning && node /tmp/fling-chess-flights-gen.mjs",
     "smoke": "node scripts/ws-smoke.mjs",

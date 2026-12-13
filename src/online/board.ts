@@ -12,14 +12,25 @@ import {
   type Move,
   type PieceType,
 } from '../chess/engine';
+import { createReleaseModel, gestureLimitFor, releaseDeadlineFor, type ReleaseModel } from '../ball';
+import { Band } from '../band';
+import { config } from '../config';
 import {
+  FLING_MAX_SPEED,
   Flight,
+  centerOf,
   clampImpulse,
   isThrow,
   trajectoryDistance,
   type BarrierLine,
   type FlightOutcome,
 } from '../fling';
+
+/**
+ * Pointer samples the legacy release model keeps. Same number as the old
+ * `this.samples` buffer, so `legacy` behaves exactly as before.
+ */
+const LEGACY_MAX_SAMPLES = 12;
 
 const GLYPH: Record<PieceType, string> = {
   k: '♚',
@@ -131,6 +142,9 @@ export class Board {
   private piecesEl: HTMLDivElement;
   private hintsEl: SVGGElement;
   private overlayEl: SVGSVGElement;
+  /** Rubber band of the ball model: its own SVG below the pieces. */
+  private bandSvg: SVGSVGElement;
+  private band: Band;
   private flippedView = false;
   private trajectoryEl: SVGGElement;
   private trajectoryLine: SVGPathElement;
@@ -151,7 +165,12 @@ export class Board {
   private highlighted: number | null = null;
   private hovered: number | null = null;
   private flying: Flying | null = null;
-  private samples: { t: number; x: number; y: number }[] = [];
+  /**
+   * The release model of the current gesture (`ball` or `legacy`, see
+   * `src/ball.ts`). Created on pointerdown from `config`, so the model of a
+   * gesture cannot change while the piece is held.
+   */
+  private releaseModel: ReleaseModel | null = null;
   private rect = { left: 0, top: 0, width: 1, height: 1 };
   private lastPointer = { x: 0, y: 0 };
   private raf = 0;
@@ -168,6 +187,7 @@ export class Board {
     this.flingDeadlineMs = options.flingDeadlineMs ?? 0;
     root.innerHTML = `
       <div class="squares"></div>
+      <svg class="overlay band-layer" viewBox="0 0 8 8" aria-hidden="true"></svg>
       <div class="pieces"></div>
       <svg class="overlay" viewBox="0 0 8 8" aria-hidden="true">
         <g class="hints"></g>
@@ -182,7 +202,9 @@ export class Board {
     this.squaresEl = root.querySelector<HTMLDivElement>('.squares')!;
     this.piecesEl = root.querySelector<HTMLDivElement>('.pieces')!;
     this.hintsEl = root.querySelector<SVGGElement>('.hints')!;
-    this.overlayEl = root.querySelector<SVGSVGElement>('svg.overlay')!;
+    this.overlayEl = root.querySelector<SVGSVGElement>('svg.overlay:not(.band-layer)')!;
+    this.bandSvg = root.querySelector<SVGSVGElement>('svg.band-layer')!;
+    this.band = new Band(this.bandSvg);
     this.trajectoryEl = root.querySelector<SVGGElement>('.trajectory')!;
     this.trajectoryLine = root.querySelector<SVGPathElement>('.trajectory-line')!;
     this.trajectoryDot = root.querySelector<SVGCircleElement>('.trajectory-dot')!;
@@ -238,6 +260,7 @@ export class Board {
     this.squaresEl.classList.toggle('is-flipped', flipped);
     this.piecesEl.classList.toggle('is-flipped', flipped);
     this.overlayEl.classList.toggle('is-flipped', flipped);
+    this.bandSvg.classList.toggle('is-flipped', flipped);
     this.clearSelection();
   }
 
@@ -517,6 +540,19 @@ export class Board {
     return { x, y, square: inside ? rank * 8 + file : null };
   }
 
+  /**
+   * Pointer position in board units *without* the flipped-board mirror: piece
+   * transforms, the flight and the release model all work in this space (the
+   * CSS turns the layers by 180° for Black), so the ball and its band land on
+   * the field the player actually points at.
+   */
+  private modelPoint(clientX: number, clientY: number): { x: number; y: number } {
+    return {
+      x: ((clientX - this.rect.left) / this.rect.width) * 8,
+      y: ((clientY - this.rect.top) / this.rect.height) * 8,
+    };
+  }
+
   private movesFrom(square: number): Move[] {
     return this.targets.get(square) ?? [];
   }
@@ -525,18 +561,6 @@ export class Board {
     const candidates = moves.filter((move) => move.to === square);
     if (candidates.length === 0) return null;
     return candidates.find((move) => move.promotion === 'q') ?? candidates[0];
-  }
-
-  private sampleVelocity(now: number): { vx: number; vy: number; speed: number } {
-    const newest = this.samples.at(-1);
-    if (!newest || now - newest.t > 80) return { vx: 0, vy: 0, speed: 0 };
-    const recent = this.samples.filter((sample) => now - sample.t <= 110);
-    if (recent.length < 2) return { vx: 0, vy: 0, speed: 0 };
-    const first = recent[0];
-    const last = recent[recent.length - 1];
-    const dt = (last.t - first.t) / 1000;
-    if (dt <= 0.008) return { vx: 0, vy: 0, speed: 0 };
-    return clampImpulse((last.x - first.x) / dt, (last.y - first.y) / dt);
   }
 
   private onPointerDown(event: PointerEvent): void {
@@ -587,7 +611,7 @@ export class Board {
     event.preventDefault();
     const moves = this.movesFrom(square);
     if (moves.length === 0) return;
-    const start = this.boardUnits(event.clientX, event.clientY);
+    const start = this.modelPoint(event.clientX, event.clientY);
     this.selection = {
       from: square,
       moves,
@@ -607,29 +631,40 @@ export class Board {
     this.squareEls[square].classList.add('origin');
     this.pieceEls.get(square)?.classList.add('ghost', 'is-held');
     if (this.showHints) this.drawHints(moves);
-    this.samples.length = 0;
-    this.samples.push({ t: performance.now(), x: start.x, y: start.y });
+    // The piece itself is the ball: it sits on its square at pointerdown and
+    // the grab offset keeps the cursor from "jumping" it, whatever the model.
+    this.releaseModel = createReleaseModel(config.model, {
+      tauMs: config.ballTau,
+      aMax: config.ballAMax,
+      maxSamples: LEGACY_MAX_SAMPLES,
+    });
+    this.releaseModel.grab(performance.now(), centerOf(square), { x: start.x, y: start.y });
     this.onGesture?.(0);
     this.startAimLoop();
     this.updateCursor(event.clientX, event.clientY);
-    if (this.flingDeadlineMs > 0) {
+    // The ball model's capped force needs a run-up, so its gesture gets a
+    // longer deadline than a legacy one (see BALL_MIN_DEADLINE_MS).
+    const deadlineMs = releaseDeadlineFor(this.flingDeadlineMs, this.releaseModel.kind);
+    if (deadlineMs > 0) {
       // Like the gesture length cap: release the piece with the current
       // velocity instead of cancelling the throw.
       this.deadlineTimer = window.setTimeout(() => {
         this.deadlineTimer = 0;
         if (this.selection) this.finishDrag();
-      }, this.flingDeadlineMs);
+      }, deadlineMs);
     }
   }
 
   private clearSelection(): void {
     const selection = this.selection;
     this.selection = null;
+    this.releaseModel = null;
     if (this.deadlineTimer) {
       window.clearTimeout(this.deadlineTimer);
       this.deadlineTimer = 0;
     }
     this.stopAimLoop();
+    this.band.hide();
     this.onGesture?.(null);
     this.clearHints();
     this.setHighlight(null);
@@ -639,7 +674,13 @@ export class Board {
       this.el.releasePointerCapture(selection.pointerId);
     }
     this.squareEls[selection.from].classList.remove('origin');
-    this.pieceEls.get(selection.from)?.classList.remove('ghost', 'is-held');
+    const held = this.pieceEls.get(selection.from);
+    if (held) {
+      // An active release model may have moved the held piece (ball); put it
+      // back on its square. With the legacy model this is a no-op.
+      place(held, selection.from);
+      held.classList.remove('ghost', 'is-held');
+    }
     this.updateCursor(this.lastPointer.x, this.lastPointer.y);
   }
 
@@ -661,8 +702,8 @@ export class Board {
     if (!selection || this.busy || selection.pointerId !== event.pointerId) return;
 
     const { x, y } = this.boardUnits(event.clientX, event.clientY);
-    this.samples.push({ t: performance.now(), x, y });
-    while (this.samples.length > 12) this.samples.shift();
+    // the model (and the band) work in unmirrored board units
+    this.releaseModel?.pull(performance.now(), this.modelPoint(event.clientX, event.clientY));
 
     if (!selection.moved) {
       const dx = event.clientX - selection.downX;
@@ -693,9 +734,13 @@ export class Board {
 
   private updateAim(clientX: number, clientY: number): void {
     const selection = this.selection;
-    if (!selection) return;
+    const model = this.releaseModel;
+    if (!selection || !model) return;
     const now = performance.now();
-    const { vx, vy, speed } = this.sampleVelocity(now);
+    model.advance(now);
+    // same cap as the throw itself, so the preview cannot promise more than the
+    // physics allows (the ball model's release velocity is unclamped)
+    const { vx, vy, speed } = clampImpulse(model.velocity.vx, model.velocity.vy);
     const { square } = this.boardUnits(clientX, clientY);
 
     // turbo only scales a real throw; a slow release stays a precise drop
@@ -752,6 +797,8 @@ export class Board {
     const pointerId = selection.pointerId;
     const wasDragged = selection.moved;
     selection.pointerId = null;
+    // the band vanishes with the release, not one frame later
+    this.band.hide();
     if (pointerId !== null && this.el.hasPointerCapture(pointerId)) {
       this.el.releasePointerCapture(pointerId);
     }
@@ -762,7 +809,9 @@ export class Board {
       return;
     }
 
-    const { vx, vy, speed } = this.sampleVelocity(performance.now());
+    const now = performance.now();
+    const raw = this.releaseModel?.release(now) ?? { vx: 0, vy: 0, speed: 0 };
+    const { vx, vy, speed } = clampImpulse(raw.vx, raw.vy);
     const { square } = this.boardUnits(this.lastPointer.x, this.lastPointer.y);
     const from = selection.from;
     const move = square === null ? null : this.pickMove(selection.moves, square);
@@ -793,23 +842,54 @@ export class Board {
     return this.factor ? this.factor() : 1;
   }
 
-  /** Current gesture length limit in fields (`Infinity` when unlimited). */
+  /**
+   * Current gesture length limit in fields (`Infinity` when unlimited). The
+   * ball model never lets a gesture be cut short before `BALL_MIN_GESTURE`: its
+   * capped force needs a run-up, otherwise the automatic release is no throw.
+   */
   private gestureLimit(): number {
-    if (!this.maxGesture) return Infinity;
-    const value = this.maxGesture();
-    return Number.isFinite(value) ? Math.max(0, value) : Infinity;
+    const option = this.maxGesture ? this.maxGesture() : Infinity;
+    return gestureLimitFor(option, this.releaseModel?.kind ?? 'legacy');
   }
 
   /** Repaints the preview every frame while a piece is selected. */
   private startAimLoop(): void {
-    if (!this.factor || this.aimRaf) return;
+    const model = this.releaseModel;
+    // The ball has to keep moving (and come to rest) while the cursor stands
+    // still, so it needs frames even without a growing turbo factor.
+    const animated = this.factor !== null || (model !== null && model.kind === 'ball');
+    if (!animated || this.aimRaf) return;
     const tick = (): void => {
       this.aimRaf = 0;
-      if (!this.selection) return;
+      if (!this.selection || !this.releaseModel) return;
       this.updateAim(this.lastPointer.x, this.lastPointer.y);
+      this.paintHeld();
       this.aimRaf = requestAnimationFrame(tick);
     };
     this.aimRaf = requestAnimationFrame(tick);
+  }
+
+  /**
+   * Ball model: draw the held piece where the ball is (not where the cursor
+   * is), so the lag and the swing are visible, and draw the rubber band from
+   * it to the band target. The legacy model leaves the piece on its square and
+   * has no band, exactly as before.
+   */
+  private paintHeld(): void {
+    const selection = this.selection;
+    const model = this.releaseModel;
+    if (!selection || !model) {
+      this.band.hide();
+      return;
+    }
+    // Only while the pointer is down: a click-select holds nothing.
+    if (selection.pointerId === null) this.band.hide();
+    else this.band.update(model, FLING_MAX_SPEED);
+    if (model.kind !== 'ball') return;
+    const el = this.pieceEls.get(selection.from);
+    if (!el) return;
+    const position = model.position;
+    this.positionAt(el, position.x, position.y);
   }
 
   private stopAimLoop(): void {

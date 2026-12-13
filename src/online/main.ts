@@ -56,6 +56,7 @@ const resumeButton = document.getElementById('resumeButton') as HTMLButtonElemen
 const forgetButton = document.getElementById('forgetButton') as HTMLButtonElement;
 
 const LOBBY_HINT = 'Both players get 1:00 minute.';
+// The keys keep the old `arrowchess:` prefix on purpose.
 /**
  * The newest game this browser played. Only the id is stored: which seat you
  * play is decided by the server from your guest identity, so there is no seat

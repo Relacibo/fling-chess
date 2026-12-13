@@ -1,5 +1,23 @@
 import './style.css';
-import { config, setFriction, setHoldLimit, setHoldMs, setTargetStyle } from './config';
+import {
+  BALL_A_MAX_MAX,
+  BALL_A_MAX_MIN,
+  BALL_TAU_MAX,
+  BALL_TAU_MIN,
+  createReleaseModel,
+  type ReleaseModel,
+} from './ball';
+import { Band } from './band';
+import {
+  config,
+  setBallAMax,
+  setBallTau,
+  setFriction,
+  setHoldLimit,
+  setHoldMs,
+  setTargetStyle,
+  setThrowModel,
+} from './config';
 import {
   Chess,
   fileOf,
@@ -9,7 +27,17 @@ import {
   type Move,
   type PieceType,
 } from './chess/engine';
-import { Flight, clampImpulse, isThrow, trajectoryDistance } from './fling';
+import {
+  FLING_MAX_SPEED,
+  Flight,
+  centerOf,
+  clampImpulse,
+  isThrow,
+  trajectoryDistance,
+} from './fling';
+
+/** Pointer samples the legacy release model keeps (same as before). */
+const LEGACY_MAX_SAMPLES = 12;
 
 const GLYPH: Record<PieceType, string> = {
   k: '♚',
@@ -25,6 +53,7 @@ const COLOR_NAME: Record<Color, string> = { w: 'Weiß', b: 'Schwarz' };
 const boardEl = document.getElementById('board')!;
 boardEl.innerHTML = `
   <div class="squares"></div>
+  <svg class="overlay band-layer" viewBox="0 0 8 8" aria-hidden="true"></svg>
   <div class="pieces"></div>
   <svg class="overlay" viewBox="0 0 8 8" aria-hidden="true">
     <g class="hints"></g>
@@ -44,6 +73,9 @@ boardEl.innerHTML = `
 
 const squaresEl = boardEl.querySelector<HTMLDivElement>('.squares')!;
 const piecesEl = boardEl.querySelector<HTMLDivElement>('.pieces')!;
+const bandLayer = boardEl.querySelector<SVGSVGElement>('svg.band-layer')!;
+/** Visible rubber band of the ball model (above the fields, below the piece). */
+const band = new Band(bandLayer);
 const hintsEl = boardEl.querySelector<SVGGElement>('.hints')!;
 const holdEl = boardEl.querySelector<SVGGElement>('.hold')!;
 const holdRing = boardEl.querySelector<SVGRectElement>('.hold-ring')!;
@@ -64,6 +96,13 @@ const holdLimitInput = document.getElementById('holdLimit') as HTMLInputElement;
 const holdMsInput = document.getElementById('holdMs') as HTMLInputElement;
 const holdOutput = document.getElementById('holdOut') as HTMLOutputElement;
 const holdItem = holdLimitInput.closest('.tray-item') as HTMLElement;
+const ballInput = document.getElementById('ball') as HTMLInputElement;
+const ballTauInput = document.getElementById('ballTau') as HTMLInputElement;
+const ballTauOutput = document.getElementById('tauOut') as HTMLOutputElement;
+const ballTauItem = ballTauInput.closest('.tray-item') as HTMLElement;
+const ballAMaxInput = document.getElementById('ballAMax') as HTMLInputElement;
+const ballAMaxOutput = document.getElementById('aMaxOut') as HTMLOutputElement;
+const ballAMaxItem = ballAMaxInput.closest('.tray-item') as HTMLElement;
 
 const squareEls: HTMLDivElement[] = [];
 for (let square = 0; square < 64; square++) {
@@ -108,7 +147,14 @@ let flingBusy = false;
 let flingSeq = 0;
 let holdTimer = 0;
 let holdAnim: Animation | null = null;
-const pointerSamples: { t: number; x: number; y: number }[] = [];
+/**
+ * How the release of the current gesture becomes an impulse (`src/ball.ts`):
+ * the ball on the rubber band, or the legacy straight line. Built on grab, so
+ * the model cannot change mid-gesture.
+ */
+let releaseModel: ReleaseModel | null = null;
+/** Frames for the ball model: it has to keep moving while the cursor rests. */
+let heldRaf = 0;
 const rectCache = { left: 0, top: 0, width: 1, height: 1 };
 
 /** Cached board box: reading it on every pointer event would force layout each time. */
@@ -308,28 +354,49 @@ function positionAt(el: HTMLDivElement, x: number, y: number): void {
   el.style.transform = `translate(${(x - 0.5) * 100}%, ${(y - 0.5) * 100}%) scale(1.04)`;
 }
 
-/**
- * Throw speed in squares per second, taken from the raw pointer events of the
- * last ~110 ms. Zero when the pointer already rested (that is a normal drop).
- */
-function sampleVelocity(now: number): { vx: number; vy: number; speed: number } {
-  const newest = pointerSamples.at(-1);
-  if (!newest || now - newest.t > 80) return { vx: 0, vy: 0, speed: 0 };
-  const recent = pointerSamples.filter((sample) => now - sample.t <= 110);
-  if (recent.length < 2) return { vx: 0, vy: 0, speed: 0 };
-  const first = recent[0];
-  const last = recent[recent.length - 1];
-  const dt = (last.t - first.t) / 1000;
-  if (dt <= 0.008) return { vx: 0, vy: 0, speed: 0 };
-
-  const vx0 = (last.x - first.x) / dt;
-  const vy0 = (last.y - first.y) / dt;
-  return clampImpulse(vx0, vy0);
-}
-
 /* ------------------------------------------------------------------ *
  * fling mode: wipe across the board and the piece is thrown
+ *
+ * `releaseModel` (src/ball.ts) decides where the held piece is drawn and which
+ * impulse a release yields: the ball on the dashed rubber band (default) or the
+ * legacy pointer speed of the last ~110 ms. Both return the velocity unclamped,
+ * `clampImpulse` caps it at FLING_MAX_SPEED as before.
  * ------------------------------------------------------------------ */
+
+/**
+ * Ball model: advance the simulation and draw the piece where the ball is (not
+ * where the cursor is), so the lag and the swing are visible. The rubber band to
+ * the target is drawn in the same frame, hiding at once once the pointer is up.
+ */
+function startHeldLoop(): void {
+  if (heldRaf || !releaseModel) return;
+  const tick = (): void => {
+    heldRaf = 0;
+    const model = releaseModel;
+    const active = selection;
+    if (!model || !active || flingBusy) return;
+    model.advance(performance.now());
+    if (active.pointerId === null) band.hide();
+    else band.update(model, FLING_MAX_SPEED);
+    if (model.kind === 'ball') {
+      const el = pieceEls.get(active.from);
+      if (el) {
+        const position = model.position;
+        positionAt(el, position.x, position.y);
+      }
+    }
+    updateFlingAim(lastPointer.x, lastPointer.y);
+    heldRaf = requestAnimationFrame(tick);
+  };
+  heldRaf = requestAnimationFrame(tick);
+}
+
+function stopHeldLoop(): void {
+  if (heldRaf) {
+    cancelAnimationFrame(heldRaf);
+    heldRaf = 0;
+  }
+}
 
 function showTrajectory(from: number, vx: number, vy: number): void {
   const speed = Math.hypot(vx, vy);
@@ -396,8 +463,12 @@ function autoRelease(): void {
 
 /** While dragging: show the field under the cursor (slow) or the throw preview (fast). */
 function updateFlingAim(clientX: number, clientY: number): void {
-  if (!selection) return;
-  const { vx, vy, speed } = sampleVelocity(performance.now());
+  const model = releaseModel;
+  if (!selection || !model) return;
+  model.advance(performance.now());
+  // the same cap as the throw, so the preview cannot promise more than the
+  // physics allows
+  const { vx, vy, speed } = clampImpulse(model.velocity.vx, model.velocity.vy);
   const { square } = boardUnits(clientX, clientY);
 
   if (!isThrow(speed)) {
@@ -414,7 +485,13 @@ function updateFlingAim(clientX: number, clientY: number): void {
 function startFling(): void {
   if (!selection) return;
   clearHold();
-  const { vx, vy, speed } = sampleVelocity(performance.now());
+  stopHeldLoop();
+  // the release removes the band at once, not on the next frame
+  band.hide();
+  const now = performance.now();
+  const raw = releaseModel?.release(now) ?? { vx: 0, vy: 0, speed: 0 };
+  releaseModel = null;
+  const { vx, vy, speed } = clampImpulse(raw.vx, raw.vy);
   hideTrajectory();
 
   // a slow drag is just a normal drop onto the field under the cursor
@@ -434,10 +511,12 @@ function startFling(): void {
     return;
   }
 
-  // the piece stays where it is and is thrown from there
+  // the piece stays where it is and is thrown from there (the ball may have
+  // been drawn somewhere else meanwhile)
   el.classList.remove('ghost');
   el.classList.add('airborne');
   el.style.transition = 'none';
+  place(el, from);
 
   flung = {
     from,
@@ -587,9 +666,19 @@ function startSelection(square: number, event: PointerEvent): void {
   hideArrow();
   hideTrajectory();
   armHold();
-  const start = boardUnits(event.clientX, event.clientY);
-  pointerSamples.length = 0;
-  pointerSamples.push({ t: performance.now(), x: start.x, y: start.y });
+  // Both release models start at the piece: the cursor may sit anywhere on the
+  // square, the grab offset keeps the ball from jumping to it.
+  releaseModel = null;
+  if (config.target === 'fling') {
+    const start = boardUnits(event.clientX, event.clientY);
+    releaseModel = createReleaseModel(config.model, {
+      tauMs: config.ballTau,
+      aMax: config.ballAMax,
+      maxSamples: LEGACY_MAX_SAMPLES,
+    });
+    releaseModel.grab(performance.now(), centerOf(square), { x: start.x, y: start.y });
+    startHeldLoop();
+  }
 }
 
 function clearSelection(): void {
@@ -601,12 +690,20 @@ function clearSelection(): void {
   flung = null;
   flingBusy = false;
   flingSeq += 1;
+  stopHeldLoop();
+  releaseModel = null;
+  band.hide();
   const { from, pointerId } = selection;
   if (pointerId !== null && boardEl.hasPointerCapture(pointerId)) {
     boardEl.releasePointerCapture(pointerId);
   }
   squareEls[from].classList.remove('origin');
-  pieceEls.get(from)?.classList.remove('ghost');
+  const held = pieceEls.get(from);
+  if (held) {
+    // the ball model draws the held piece off its square; put it back
+    place(held, from);
+    held.classList.remove('ghost');
+  }
   hintsEl.replaceChildren();
   setHighlight(null);
   hideTrajectory();
@@ -784,10 +881,10 @@ function onPointerMove(event: PointerEvent): void {
     selection.pointerId === event.pointerId &&
     !flingBusy
   ) {
-    // sample raw pointer events (not the rAF-throttled ones) so the throw speed is accurate
+    // hand every raw pointer event to the release model (not the rAF-throttled
+    // one) so the ball follows the cursor and the legacy speed stays accurate
     const { x, y } = boardUnits(event.clientX, event.clientY);
-    pointerSamples.push({ t: performance.now(), x, y });
-    while (pointerSamples.length > 12) pointerSamples.shift();
+    releaseModel?.pull(performance.now(), { x, y });
   }
 
   if (!selection || flingBusy) return;
@@ -859,6 +956,21 @@ function paintControls(): void {
   holdMsInput.disabled = !config.holdLimit;
   holdItem.classList.toggle('is-off', !config.holdLimit);
   holdOutput.textContent = `${(config.holdMs / 1000).toFixed(2).replace('.', ',')} s`;
+
+  const ball = config.model === 'ball';
+  ballInput.checked = ball;
+  ballTauInput.min = String(BALL_TAU_MIN);
+  ballTauInput.max = String(BALL_TAU_MAX);
+  ballTauInput.value = String(config.ballTau);
+  ballTauInput.disabled = !ball;
+  ballTauItem.classList.toggle('is-off', !ball);
+  ballTauOutput.textContent = `${config.ballTau} ms`;
+  ballAMaxInput.min = String(BALL_A_MAX_MIN);
+  ballAMaxInput.max = String(BALL_A_MAX_MAX);
+  ballAMaxInput.value = String(config.ballAMax);
+  ballAMaxInput.disabled = !ball;
+  ballAMaxItem.classList.toggle('is-off', !ball);
+  ballAMaxOutput.textContent = String(config.ballAMax);
 }
 
 for (const button of segButtons) {
@@ -884,6 +996,22 @@ holdMsInput.addEventListener('input', () => {
   setHoldMs(Number(holdMsInput.value));
   paintControls();
   if (config.holdLimit) armHold();
+});
+
+ballInput.addEventListener('change', () => {
+  setThrowModel(ballInput.checked ? 'ball' : 'legacy');
+  clearSelection();
+  paintControls();
+});
+
+ballTauInput.addEventListener('input', () => {
+  setBallTau(Number(ballTauInput.value));
+  paintControls();
+});
+
+ballAMaxInput.addEventListener('input', () => {
+  setBallAMax(Number(ballAMaxInput.value));
+  paintControls();
 });
 
 paintControls();

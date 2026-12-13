@@ -38,6 +38,17 @@
             <input type="range" id="holdMs" min="50" max="1500" step="50" value="600" />
             <output id="holdOut">0,60 s</output>
           </label>
+          <label class="tray-item">
+            <input type="checkbox" id="ball" checked />
+            <span class="tray-label">Ball</span>
+            <input type="range" id="ballTau" min="10" max="200" step="5" value="40" />
+            <output id="tauOut">40 ms</output>
+          </label>
+          <label class="tray-item">
+            <span class="tray-label">Kraft</span>
+            <input type="range" id="ballAMax" min="20" max="3000" step="10" value="300" />
+            <output id="aMaxOut">300</output>
+          </label>
         </div>
       </div>
     </main>
