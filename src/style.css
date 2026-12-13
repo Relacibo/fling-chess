@@ -585,6 +585,35 @@ button:active {
   display: none;
 }
 
+.resume-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.55rem;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.82rem;
+}
+
+.resume-row[hidden] {
+  display: none;
+}
+
+.resume-row code {
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+
+.resume-row button {
+  margin-left: auto;
+}
+
+.resume-row button + button {
+  margin-left: 0;
+}
+
 .after-game {
   display: flex;
   flex-wrap: wrap;

@@ -45,11 +45,66 @@ const linkEl = document.getElementById('link') as HTMLInputElement;
 const copyEl = document.getElementById('copy') as HTMLButtonElement;
 const openEl = document.getElementById('open') as HTMLButtonElement;
 const lobbyHint = document.getElementById('lobbyHint') as HTMLParagraphElement;
+const resumeRow = document.getElementById('resumeRow') as HTMLDivElement;
+const resumeGameEl = document.getElementById('resumeGame') as HTMLElement;
+const resumeButton = document.getElementById('resumeButton') as HTMLButtonElement;
+const forgetButton = document.getElementById('forgetButton') as HTMLButtonElement;
 
 const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
-/** The seat ticket lives in sessionStorage, never in the address bar. */
+/**
+ * The seat ticket is kept in localStorage so a reload, a closed tab or a
+ * network drop can come back to the same seat. It never goes into the address
+ * bar; `fling:last` points at the newest game for the resume button.
+ */
 const TICKET_PREFIX = 'fling:ws:';
+const TICKET_LAST = 'fling:last';
+const TICKET_TTL_MS = 3 * 60 * 60 * 1000;
 const ticketKey = (id: string): string => `${TICKET_PREFIX}${id}`;
+
+interface StoredGame {
+  game: string;
+  url: string;
+  at: number;
+}
+
+function rememberGame(game: string, url: string): void {
+  try {
+    localStorage.setItem(ticketKey(game), url);
+    if (!url.includes('?ticket=')) return;
+    const raw = localStorage.getItem(TICKET_LAST);
+    const previous = raw ? (JSON.parse(raw) as { game?: string }) : null;
+    if (previous?.game !== game) {
+      localStorage.setItem(TICKET_LAST, JSON.stringify({ game, at: Date.now() }));
+    }
+  } catch {
+    // private mode / blocked storage: reconnect still works within the tab
+  }
+}
+
+function storedGame(): StoredGame | null {
+  try {
+    const raw = localStorage.getItem(TICKET_LAST);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { game?: string; at?: number };
+    if (!parsed.game || typeof parsed.at !== 'number') return null;
+    const url = localStorage.getItem(ticketKey(parsed.game));
+    if (!url || Date.now() - parsed.at > TICKET_TTL_MS) return null;
+    return { game: parsed.game, url, at: parsed.at };
+  } catch {
+    return null;
+  }
+}
+
+function forgetGame(): void {
+  try {
+    const raw = localStorage.getItem(TICKET_LAST);
+    const parsed = raw ? (JSON.parse(raw) as { game?: string }) : null;
+    if (parsed?.game) localStorage.removeItem(ticketKey(parsed.game));
+    localStorage.removeItem(TICKET_LAST);
+  } catch {
+    // nothing to clean up
+  }
+}
 
 let seat: ServerSeat = 'spec';
 let state: ServerState | null = null;
@@ -62,6 +117,8 @@ let pending: ServerState | null = null;
 let clockTimer = 0;
 let errorTimer = 0;
 let queue: QueueHandle | null = null;
+/** Websocket URL of the game this tab is looking at (carries the seat ticket). */
+let activeUrl = '';
 
 /* ------------------------------------------------------------------ *
  * lobby
@@ -127,7 +184,8 @@ function startQueue(): void {
 }
 
 function openGame(game: string, url: string): void {
-  sessionStorage.setItem(ticketKey(game), url);
+  activeUrl = url;
+  rememberGame(game, url);
   window.history.replaceState(null, '', `${location.pathname}?g=${game}`);
   lobbyEl.hidden = true;
   gameEl.hidden = false;
@@ -159,6 +217,7 @@ function openGame(game: string, url: string): void {
 function backToLobby(): void {
   connection?.close();
   connection = null;
+  activeUrl = '';
   stopQueue();
   state = null;
   seat = 'spec';
@@ -170,7 +229,30 @@ function backToLobby(): void {
   lobbyHint.textContent = LOBBY_HINT;
   window.history.replaceState(null, '', location.pathname);
   document.title = 'Arrow Chess – zu zweit';
+  paintResume();
 }
+
+/** Offers the last game (if its ticket is still fresh) in the lobby. */
+function paintResume(): void {
+  const stored = storedGame();
+  resumeRow.hidden = !stored;
+  if (stored) resumeGameEl.textContent = stored.game;
+}
+
+resumeButton.addEventListener('click', () => {
+  const stored = storedGame();
+  if (!stored) {
+    paintResume();
+    return;
+  }
+  linkRow.hidden = true;
+  openGame(stored.game, stored.url);
+});
+
+forgetButton.addEventListener('click', () => {
+  forgetGame();
+  paintResume();
+});
 
 newGameEl.addEventListener('click', startChallenge);
 againEl.addEventListener('click', startChallenge);
@@ -252,6 +334,11 @@ function promotionOverrides(next: ServerState): RenderOverrides {
 }
 
 function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState): void {
+  if (nextSeat === 'spec' && activeUrl.includes('?ticket=')) {
+    forgetGame();
+    showError('Dein Sitz ist abgelaufen – bitte neues Spiel oder Link');
+    lobbyHint.textContent = 'Dein Sitz ist abgelaufen. Starte ein neues Spiel.';
+  }
   seat = nextSeat;
   seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
   if (nextState.last) shownTs = nextState.last.ts;
@@ -459,13 +546,13 @@ function showError(message: string): void {
 const initialGame = params.get('g');
 if (initialGame) {
   const ticket = params.get('t');
-  const stored = sessionStorage.getItem(ticketKey(initialGame));
+  const stored = localStorage.getItem(ticketKey(initialGame));
   const url = ticket
     ? `${wsBase()}/ws/${encodeURIComponent(initialGame)}?ticket=${ticket}`
     : (stored ?? `${wsBase()}/ws/${encodeURIComponent(initialGame)}`);
-  if (ticket) sessionStorage.setItem(ticketKey(initialGame), url);
   openGame(initialGame, url);
 } else {
   lobbyEl.hidden = false;
   gameEl.hidden = true;
+  paintResume();
 }

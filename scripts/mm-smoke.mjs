@@ -169,6 +169,27 @@ async function main() {
     check(aWelcome.seat === matchedA.seat, 'the queued ticket works');
     a.close();
     b.close();
+
+    // leaving the queue: a cancelled waiter is not paired any more
+    const c = await connect(`ws://127.0.0.1:${MM_PORT}/queue`);
+    c.send({ type: 'cancel' });
+    const cancelled = await c.next(byType('cancelled'));
+    check(cancelled.type === 'cancelled', 'a waiting player can cancel');
+    const d = await connect(`ws://127.0.0.1:${MM_PORT}/queue`);
+    const e = await connect(`ws://127.0.0.1:${MM_PORT}/queue`);
+    const [matchedD, matchedE] = await Promise.all([
+      d.next(byType('matched')),
+      e.next(byType('matched')),
+    ]);
+    check(matchedD.game === matchedE.game, 'the next two players pair with each other');
+    const late = await c
+      .next(byType('matched'), 800)
+      .then(() => true)
+      .catch(() => false);
+    check(!late, 'the cancelled socket is never matched');
+    c.close();
+    d.close();
+    e.close();
   } finally {
     game.kill('SIGTERM');
     mm.kill('SIGTERM');
