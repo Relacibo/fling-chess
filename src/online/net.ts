@@ -47,6 +47,8 @@ export interface ServerState {
   rematch: { w: boolean; b: boolean };
   /** The defender's barrier for this turn, `null` when none. */
   barrier: BarrierLine | null;
+  /** Which colour each ticket seat plays (a rematch swaps them). */
+  colors: { w: 'w' | 'b'; b: 'w' | 'b' };
 }
 
 export type ServerMessage =

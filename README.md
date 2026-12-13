@@ -309,6 +309,8 @@ dieselbe Bahn rechnen:
   der Zug: Auf dem Zielfeld erscheint die Auswahl Dame/Turm/Läufer/Springer,
   erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
   noch auf seinem Startfeld; `state.promotion` sagt, wo er landet.
+- **Revanche.** Nach der Partie können beide „Revanche" wählen; dann startet
+  dieselbe Partie neu (gleiche Sitze/Tickets) mit **getauschten Farben**.
 - **Kein Patt, kein Remis.** Übrig bleibt der Zeitablauf: wem die Uhr ausgeht,
   verliert.
 

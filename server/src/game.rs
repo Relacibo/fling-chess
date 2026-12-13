@@ -71,6 +71,13 @@ pub struct Barrier {
   pub y2: f64,
 }
 
+/// Which colour each ticket seat plays (swapped by a rematch).
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Colors {
+  pub w: &'static str,
+  pub b: &'static str,
+}
+
 /// Who already asked for a rematch after the game ended.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Rematch {
@@ -98,6 +105,7 @@ pub struct State {
   pub promotion: Option<Pending>,
   pub rematch: Rematch,
   pub barrier: Option<Barrier>,
+  pub colors: Colors,
 }
 
 pub struct Inner {
@@ -112,6 +120,8 @@ pub struct Inner {
   rematch: [bool; 2],
   /// The defender may draw one barrier per opposing turn.
   barrier: Option<Barrier>,
+  /// Seat W plays black after a rematch.
+  swapped: bool,
   /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
   /// A seat counts as taken once somebody connected with its ticket, even if
@@ -130,6 +140,11 @@ pub fn epoch_ms() -> i64 {
     .duration_since(UNIX_EPOCH)
     .map(|d| d.as_millis() as i64)
     .unwrap_or(0)
+}
+
+/// Ticket seats are 0 (W) and 1 (B), independent of the colour they play.
+fn seat_index(seat: Seat) -> usize {
+  if seat == Seat::W { 0 } else { 1 }
 }
 
 fn turn_index(chess: &Chess) -> usize {
@@ -156,6 +171,7 @@ impl Game {
         promotion: None,
         rematch: [false, false],
         barrier: None,
+        swapped: false,
         seats: [None, None],
         joined: [false, false],
       }),
@@ -352,14 +368,27 @@ impl Inner {
         b: self.rematch[1],
       },
       barrier: self.barrier,
+      colors: Colors {
+        w: if self.swapped { "b" } else { "w" },
+        b: if self.swapped { "w" } else { "b" },
+      },
+    }
+  }
+
+  /// Colour of a ticket seat; a rematch swaps them.
+  fn color_of(&self, seat: Seat) -> Option<Color> {
+    match seat {
+      Seat::Spec => None,
+      Seat::W => Some(if self.swapped { Color::Black } else { Color::White }),
+      Seat::B => Some(if self.swapped { Color::White } else { Color::Black }),
     }
   }
 
   fn check_turn(&self, connection: u64, seat: Seat) -> Result<(), String> {
-    let Some(color) = seat.color() else {
+    let Some(color) = self.color_of(seat) else {
       return Err("Zuschauer können nicht ziehen".to_string());
     };
-    let index = if color == Color::White { 0 } else { 1 };
+    let index = seat_index(seat);
     if self.seats[index] != Some(connection) {
       return Err("Dieser Sitz ist woanders verbunden".to_string());
     }
@@ -384,10 +413,10 @@ impl Inner {
     seat: Seat,
     barrier: Barrier,
   ) -> Result<(), String> {
-    let Some(color) = seat.color() else {
+    let Some(color) = self.color_of(seat) else {
       return Err("Zuschauer können keine Barriere ziehen".to_string());
     };
-    let index = if color == Color::White { 0 } else { 1 };
+    let index = seat_index(seat);
     if self.seats[index] != Some(connection) {
       return Err("Dieser Sitz ist woanders verbunden".to_string());
     }
@@ -405,10 +434,10 @@ impl Inner {
   }
 
   fn vote_rematch(&mut self, connection: u64, seat: Seat) -> Result<(), String> {
-    let Some(color) = seat.color() else {
+    let Some(color) = self.color_of(seat) else {
       return Err("Zuschauer können keine Revanche fordern".to_string());
     };
-    let index = if color == Color::White { 0 } else { 1 };
+    let index = seat_index(seat);
     if self.seats[index] != Some(connection) {
       return Err("Dieser Sitz ist woanders verbunden".to_string());
     }
@@ -417,6 +446,8 @@ impl Inner {
     }
     self.rematch[index] = true;
     if self.rematch[0] && self.rematch[1] {
+      // a rematch swaps the colours of the two ticket seats
+      self.swapped = !self.swapped;
       self.reset_for_rematch();
     }
     Ok(())
@@ -496,7 +527,7 @@ fn throw_into(
     .get(from)
     .and_then(|square| *square)
     .ok_or_else(|| "Auf dem Startfeld steht keine Figur".to_string())?;
-  if Some(piece.color) != seat.color() {
+  if Some(piece.color) != inner.color_of(seat) {
     return Err("Das ist nicht deine Figur".to_string());
   }
   inner.settle_clock();
@@ -590,13 +621,13 @@ fn promote_into(
   let Some(pending) = inner.promotion.clone() else {
     return Err("Keine Beförderung ausstehend".to_string());
   };
-  let Some(color) = seat.color() else {
+  let Some(color) = inner.color_of(seat) else {
     return Err("Zuschauer können nicht ziehen".to_string());
   };
   if pending.color != color.as_char().to_string() {
     return Err("Das ist nicht deine Beförderung".to_string());
   }
-  let index = if color == Color::White { 0 } else { 1 };
+  let index = seat_index(seat);
   if inner.seats[index] != Some(connection) {
     return Err("Dieser Sitz ist woanders verbunden".to_string());
   }
@@ -625,7 +656,7 @@ fn drop_into(
     .get(from)
     .and_then(|square| *square)
     .ok_or_else(|| "Auf dem Startfeld steht keine Figur".to_string())?;
-  if Some(piece.color) != seat.color() {
+  if Some(piece.color) != inner.color_of(seat) {
     return Err("Das ist nicht deine Figur".to_string());
   }
   inner.settle_clock();
@@ -906,6 +937,30 @@ mod tests {
     assert_eq!(state.clock.w, CLOCK_MS);
     assert!(state.fen.starts_with("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"));
     assert!(!state.rematch.w && !state.rematch.b);
+  }
+
+  #[test]
+  fn a_rematch_swaps_the_colours() {
+    let game = game_with_two_players();
+    {
+      let mut inner = game.lock();
+      inner.chess = Chess::from_fen("7k/8/8/8/8/8/8/Q6K w - - 0 1").unwrap();
+    }
+    game.drop(1, Seat::W, 56, 7).expect("Qxh8");
+    assert_eq!(game.state().result.as_deref(), Some("1-0"));
+
+    game.rematch(1, Seat::W).expect("white votes");
+    game.rematch(2, Seat::B).expect("black votes");
+    let state = game.state();
+    assert_eq!(state.colors.w, "b", "seat W plays black now");
+    assert_eq!(state.colors.b, "w");
+    assert_eq!(state.turn, "w");
+
+    assert_eq!(
+      game.drop(1, Seat::W, 52, 36).unwrap_err(),
+      "Du bist nicht am Zug"
+    );
+    game.drop(2, Seat::B, 52, 36).expect("seat B is white and starts");
   }
 
   #[test]

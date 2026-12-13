@@ -180,6 +180,8 @@ function forgetGame(): void {
 }
 
 let seat: ServerSeat = 'spec';
+/** Colour of this tab's seat; a rematch swaps it. */
+let myColor: Color | null = null;
 let state: ServerState | null = null;
 let receivedAt = performance.now();
 /** `last.ts` of the throw that has already been animated. */
@@ -400,13 +402,13 @@ const board = new Board(boardEl, {
   canMove: (color: Color) => {
     if (!state || state.status !== 'playing') return false;
     if (state.promotion) return false;
-    return seat === color && state.turn === color;
+    return myColor === color && state.turn === color;
   },
   canDrawBarrier: () =>
     state !== null &&
     state.status === 'playing' &&
-    seat !== 'spec' &&
-    state.turn !== seat,
+    myColor !== null &&
+    state.turn !== myColor,
   onBarrier: (barrier) => {
     if (!connection?.barrier(barrier)) showError('Keine Verbindung zum Server');
   },
@@ -441,10 +443,12 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
     lobbyHint.textContent = 'Dein Sitz ist abgelaufen. Starte ein neues Spiel.';
   }
   seat = nextSeat;
-  seatEl.textContent = seat === 'spec' ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[seat]}`;
+  myColor = nextSeat !== 'spec' ? nextState.colors[nextSeat] : null;
+  seatEl.textContent =
+    myColor === null ? 'Du schaust zu' : `Du spielst ${COLOR_NAME[myColor]}`;
   if (nextState.last) shownTs = nextState.last.ts;
-  board.setFlipped(nextSeat === 'b');
-  gameEl.classList.toggle('is-black', nextSeat === 'b');
+  board.setFlipped(myColor === 'b');
+  gameEl.classList.toggle('is-black', myColor === 'b');
   board.setBarriers(nextState.barrier ? [nextState.barrier] : []);
   state = nextState;
   receivedAt = performance.now();
@@ -477,6 +481,9 @@ function applyState(next: ServerState): void {
 
   state = next;
   receivedAt = performance.now();
+  myColor = seat !== 'spec' ? next.colors[seat] : null;
+  board.setFlipped(myColor === 'b');
+  gameEl.classList.toggle('is-black', myColor === 'b');
   board.setBarriers(next.barrier ? [next.barrier] : []);
 
   // The pawn on its way to promotion is still on `from` in the FEN: keep it
@@ -511,18 +518,18 @@ function paintHud(): void {
   const pending = state.status === 'playing' ? state.promotion : null;
   if (pending) {
     statusEl.textContent =
-      seat === pending.color
+      myColor === pending.color
         ? 'Beförderung: Figur wählen'
         : `${COLOR_NAME[pending.color]} wählt die Beförderung …`;
   } else if (state.status === 'waiting') {
-    statusEl.textContent = seat === 'spec' ? 'Warte auf Spieler …' : 'Warte auf Gegner …';
+    statusEl.textContent = myColor === null ? 'Warte auf Spieler …' : 'Warte auf Gegner …';
   } else if (state.status === 'over') {
     statusEl.textContent = resultText(state.result);
   } else {
     statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
   }
   const defending =
-    state.status === 'playing' && seat !== 'spec' && state.turn !== seat;
+    state.status === 'playing' && myColor !== null && state.turn !== myColor;
   barrierHint.hidden = !defending;
   if (defending) {
     barrierHint.textContent = state.barrier
@@ -542,11 +549,11 @@ function paintHud(): void {
   }
   paintPromotion();
 
-  if (seat !== 'spec') {
+  if (myColor !== null) {
     seatEl.textContent =
       state.status === 'waiting'
-        ? `Du spielst ${COLOR_NAME[seat]} – warte auf Gegner`
-        : `Du spielst ${COLOR_NAME[seat]}`;
+        ? `Du spielst ${COLOR_NAME[myColor]} – warte auf Gegner`
+        : `Du spielst ${COLOR_NAME[myColor]}`;
   }
   paintClocks();
 }
@@ -578,7 +585,7 @@ function hidePromotion(): void {
 
 function paintPromotion(): void {
   const pending = state?.status === 'playing' ? state.promotion : null;
-  const mine = pending !== null && seat !== 'spec' && pending.color === seat;
+  const mine = pending !== null && myColor !== null && pending.color === myColor;
   if (!pending || !mine) {
     hidePromotion();
     return;
