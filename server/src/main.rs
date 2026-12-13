@@ -19,6 +19,7 @@
 //! the rights of the seat it was assigned.
 
 mod admin;
+mod api_keys;
 mod auth;
 mod chess;
 mod db;
@@ -26,6 +27,7 @@ mod env;
 mod fling;
 mod game;
 mod html;
+mod mcp;
 mod measure;
 
 use std::collections::HashMap;
@@ -932,7 +934,13 @@ async fn main() {
     .iter()
     .map(Path::new)
     .find(|candidate| candidate.is_dir());
-  let router = api.merge(auth::router(auth)).merge(admin::router(admin));
+  // `/mcp` authenticates with an admin API key, not with the session cookie,
+  // so it sits next to the admin router instead of inside it.
+  let mcp = mcp::router(admin.clone());
+  let router = api
+    .merge(auth::router(auth))
+    .merge(admin::router(admin))
+    .merge(mcp);
   let router = match dist {
     Some(dist) => {
       tracing::info!("serving {}", dist.display());

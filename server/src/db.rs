@@ -34,6 +34,9 @@ type AdminColumns = (Option<i64>, Option<String>, Option<String>, String, i64);
 /// `(id, invite_id, invite name, created_at, protocol, name, size_bytes)` of a
 /// measurement joined with its invite.
 type MeasurementColumns = (i64, String, Option<String>, i64, Option<String>, Option<String>, i32);
+/// `(id, github_id, login, name, prefix, created_at, last_used_at, revoked)` of
+/// an API key.
+type KeyColumns = (i64, i64, Option<String>, String, String, i64, Option<i64>, bool);
 /// `(id, name, created_by, created_at, expires_at, revoked)` of an invite.
 type InviteColumns = (String, Option<String>, String, i64, Option<i64>, bool);
 
@@ -109,6 +112,23 @@ pub struct NewMeasurement {
   /// Bytes as uploaded; `jsonb` re-formats the text, so this is the original.
   pub size_bytes: i64,
   pub body: Value,
+}
+
+/// One API key as the admin pages and the MCP endpoint need it — never the
+/// token itself, only the hash (not selected here) and the shown prefix.
+#[derive(Clone, Debug)]
+pub struct KeyRow {
+  pub id: i64,
+  pub github_id: u64,
+  /// Login at creation time; `None` for bootstrap admins without a stored row.
+  pub login: Option<String>,
+  /// Free text the admin typed ("Claude Desktop"), not unique.
+  pub name: String,
+  /// First characters of the token (`flc_0a1b2c3d`).
+  pub prefix: String,
+  pub created_at: u64,
+  pub last_used_at: Option<u64>,
+  pub revoked: bool,
 }
 
 /// Why an upload did not happen. Anything that is not the client's fault is
@@ -443,6 +463,90 @@ impl Db {
     tx.commit().await.map_err(storage)?;
     Ok(id)
   }
+
+  /* ---------------------------------------------------------------- *
+   * API keys
+   * ---------------------------------------------------------------- */
+
+  /// Every key, newest first, for the admin page. The hashes stay behind.
+  pub async fn keys(&self) -> Result<Vec<KeyRow>> {
+    let rows: Vec<KeyColumns> = sqlx::query_as(
+      "SELECT id, github_id, login, name, prefix, created_at, last_used_at, \
+         revoked_at IS NOT NULL \
+       FROM admin_keys ORDER BY created_at DESC, id DESC",
+    )
+    .fetch_all(&self.pool)
+    .await
+    .map_err(failed)?;
+    Ok(rows.into_iter().map(key_row).collect())
+  }
+
+  /// Stores a key and returns its id. Only the hash is written.
+  pub async fn add_key(
+    &self,
+    github_id: u64,
+    login: Option<&str>,
+    name: &str,
+    hash: &str,
+    prefix: &str,
+    created_at: u64,
+  ) -> Result<i64> {
+    sqlx::query_scalar(
+      "INSERT INTO admin_keys (github_id, login, name, key_hash, prefix, created_at) \
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+    )
+    .bind(secs(github_id))
+    .bind(login)
+    .bind(name)
+    .bind(hash)
+    .bind(prefix)
+    .bind(secs(created_at))
+    .fetch_one(&self.pool)
+    .await
+    .map_err(failed)
+  }
+
+  /// Marks the key as revoked. `Ok(false)` = unknown id, already revoked counts
+  /// as done (`Ok(true)`), so a double click is not an error.
+  pub async fn revoke_key(&self, id: i64) -> Result<bool> {
+    let changed = sqlx::query(
+      "UPDATE admin_keys SET revoked_at = COALESCE(revoked_at, $2) WHERE id = $1",
+    )
+    .bind(id)
+    .bind(now_secs())
+    .execute(&self.pool)
+    .await
+    .map_err(failed)?
+    .rows_affected();
+    Ok(changed > 0)
+  }
+
+  /// The live key behind a hash: `None` for unknown or revoked keys. The
+  /// rights of the owner are checked separately on every call — a key of an
+  /// admin who lost the rights is dead without touching this row.
+  pub async fn key_by_hash(&self, hash: &str) -> Result<Option<KeyRow>> {
+    let row: Option<KeyColumns> = sqlx::query_as(
+      "SELECT id, github_id, login, name, prefix, created_at, last_used_at, \
+         revoked_at IS NOT NULL \
+       FROM admin_keys WHERE key_hash = $1 AND revoked_at IS NULL",
+    )
+    .bind(hash)
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(failed)?;
+    Ok(row.map(key_row))
+  }
+
+  /// Remembers that a key was used. Best effort: a failed write must not fail
+  /// the request that is already authorized.
+  pub async fn touch_key(&self, id: i64) {
+    let _ = sqlx::query("UPDATE admin_keys SET last_used_at = $2 WHERE id = $1")
+      .bind(id)
+      .bind(now_secs())
+      .execute(&self.pool)
+      .await
+      .map_err(|error| tracing::warn!("cannot note the key use: {error}"));
+  }
 }
 
 /// The login binds verified e-mail addresses to an admin entry.
@@ -487,6 +591,21 @@ fn id_text(id: u64) -> String {
 /// Text column back to a number; `0` for anything unexpected ("command line").
 fn text_id(value: &str) -> u64 {
   value.trim().parse().unwrap_or(0)
+}
+
+/// The column tuple of a key as the pages want it.
+fn key_row(row: KeyColumns) -> KeyRow {
+  let (id, github_id, login, name, prefix, created_at, last_used_at, revoked) = row;
+  KeyRow {
+    id,
+    github_id: u64::try_from(github_id).unwrap_or(0),
+    login,
+    name,
+    prefix,
+    created_at: unsecs(created_at),
+    last_used_at: last_used_at.map(unsecs),
+    revoked,
+  }
 }
 
 #[cfg(test)]

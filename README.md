@@ -504,7 +504,8 @@ sind in der Oberfläche nicht entfernbar, und niemand kann sich selbst entfernen
 
 ### Einladungen, Messungen, Admins
 
-Die Verwaltung hat oben zwei Bereiche: **Messungen** und **Admins**.
+Die Verwaltung hat oben drei Bereiche: **Messungen**, **Admins** und
+**Schlüssel** (API-Keys für den MCP-Endpunkt, siehe unten).
 „Messungen“ hat zwei Reiter, **Einladungen** (`/admin/invites`, auch die
 Startseite von `/admin`) und **Ergebnisse** (`/admin/measurements`).
 
@@ -544,9 +545,63 @@ eingespielte `0001_init.sql` anzufassen:
 - `measurements` — `id` (bigserial), `invite_id` (FK), `created_at`,
   `protocol`, `name`, `size_bytes`, `body` (jsonb), Indizes auf `invite_id` und
   `created_at`
+- `admin_keys` (`0003_admin_keys.sql`) — `github_id` (nicht der `admins`-FK:
+  Bootstrap-Admins haben keine Zeile), `login`, `name`, `key_hash` (SHA-256,
+  unique), `prefix` (die ersten Zeichen des Tokens für die Liste), `created_at`,
+  `last_used_at`, `revoked_at`; Index auf `github_id`
 
 Alle Zeiten sind Unix-Sekunden in `bigint`. Sessions und Raumeinladungen bleiben
 signierte Tokens ohne Tabelle.
+
+### MCP (`/mcp`)
+
+Derselbe Server spricht MCP, damit ein Agent (Claude Code, opencode, …) die
+Messungen lesen und Einladungen anlegen kann, ohne dass jemand durch die Seiten
+klickt. Der Zugang ist ein **API-Schlüssel**, den ein Admin unter
+`/admin/keys` anlegt: der Token wird dort genau einmal angezeigt (gespeichert ist
+nur sein SHA-256 und ein kurzes Präfix `flc_…` für die Liste), „Widerrufen“
+macht ihn sofort ungültig.
+
+- **Transport:** JSON-RPC 2.0 per `POST /mcp`, ein Aufruf pro Request, ohne
+  Session und ohne SSE-Stream — also die zustandslose Hälfte von MCPs
+  „Streamable HTTP“, die jeder Client versteht. `GET`/`DELETE` antworten `405`
+  (es gibt nichts zu pushen), Notifications `202`, JSON-RPC-Fehler kommen mit
+  HTTP 200, fehlender oder unbekannter Schlüssel mit `401` + `WWW-Authenticate`.
+- **Rechte:** Der Schlüssel sagt nur *wer*. Bei jedem Aufruf wird erneut geprüft,
+  ob die GitHub-ID hinter dem Schlüssel noch Admin ist (`Admin::is_admin`, wie
+  bei den Seiten) — wer die Rechte verliert, dessen Schlüssel sind sofort tot,
+  ohne dass jemand sie anfassen muss. `last_used_at` wird bei jedem Aufruf
+  mitgeschrieben.
+- **Werkzeuge:**
+  - `list_invites` — alle Einladungen mit Upload-Zahl und signiertem Link
+  - `create_invite` (optional `name`) — neue Einladung, gibt id und Link zurück
+  - `revoke_invite` (`invite_id`)
+  - `list_measurements` (`invite_id?`, `limit?`) — nur Metadaten
+  - `get_measurement` (`id`) — ein Dokument mit vollem JSON-Body
+  - `export_measurements` (`invite_id?`, `limit?`, Standard 10, max. 50) —
+    mehrere Dokumente mit Body in einem Aufruf
+- Der Endpunkt hängt am Admin-Unterbau: ohne `DATABASE_URL` antwortet er `503`
+  wie die Seiten, und `create_invite` braucht `INVITE_SECRET` (sonst lässt sich
+  kein Link signieren). Er läuft neben dem Admin-Router, weil er keinen
+  Session-Cookie hat, sondern den Bearer-Token.
+
+Ein Client trägt das als entfernten MCP-Server ein, zum Beispiel:
+
+```jsonc
+// Claude Code / Claude Desktop (mcpServers) oder opencode (mcp)
+{
+  "type": "http",
+  "url": "https://fling-chess.rcbnet.work/mcp",
+  "headers": { "Authorization": "Bearer flc_…" }
+}
+```
+
+```
+# einmal von Hand prüfen
+curl -s https://fling-chess.rcbnet.work/mcp \
+  -H "Authorization: Bearer flc_…" -H 'Content-Type: application/json' \
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{}}}'
+```
 
 ### Sicherheit
 
@@ -556,6 +611,10 @@ signierte Tokens ohne Tabelle.
   `SameSite=Lax` ist das die eigentliche CSRF-Absicherung.
 - Alle Werte in den Seiten werden HTML-escaped; die Seiten sind serverseitig
   gerendert, JavaScript gibt es nur für den Kopier-Button.
+- API-Schlüssel liegen nur als SHA-256 in der Datenbank (`admin_keys`), der
+  Token selbst existiert nur im Browser des Admins, einmal angezeigt. Kein
+  Keychain, kein „Token nochmal zeigen“: verloren heißt widerrufen und neu
+  anlegen.
 - `DATABASE_URL` ist die einzige Zustandsablage: Admins, Einladungen und
   Messungen überleben ein Deploy, weil sie in PostgreSQL stehen, nicht im
   Container. Ohne Datenbank laufen nur Spiel und Login.

@@ -12,10 +12,10 @@ use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post};
 use axum::{Form, Router};
-use fling_protocol::{now_secs, sign_invite, Invite, MeasureInvite};
+use fling_protocol::{now_secs, MeasureInvite};
 use serde::Deserialize;
 
-use super::{fmt_time, not_configured, render_measure, storage_error, Admin, Config};
+use super::{copy_row, fmt_time, not_configured, render_measure, storage_error, Admin, Config, COPY_SCRIPT};
 use crate::auth::Session;
 use crate::db::InviteRecord;
 use crate::html::escape;
@@ -138,14 +138,13 @@ fn error_message(code: &str) -> &'static str {
 /// `INVITE_SECRET`. A legacy expiry is not part of the token any more, only the
 /// list still shows it.
 fn token_of(config: &Config, record: &InviteRecord) -> Option<String> {
-  let secret = config.invite_key.as_deref()?;
-  Some(sign_invite(
-    secret,
-    &Invite::Measure(MeasureInvite {
+  measure::signed_token(
+    config.invite_key.as_deref(),
+    &MeasureInvite {
       i: record.id.clone(),
       n: record.name.clone(),
-    }),
-  ))
+    },
+  )
 }
 
 /// A legacy invite whose date has passed; new invites have no date at all.
@@ -261,24 +260,8 @@ fn link_block(config: &Config, record: &InviteRecord) -> String {
   let Some(token) = token_of(config, record) else {
     return "<span class=\"muted\">INVITE_SECRET fehlt</span>".to_string();
   };
-  let link = measure::link(&config.link_base, &token);
-  format!(
-    "<div class=\"copyrow\"><input type=\"text\" readonly value=\"{link}\" \
-     onclick=\"this.select()\"><button type=\"button\" data-copy=\"{link}\">Kopieren</button></div>",
-    link = escape(&link),
-  )
+  copy_row(&measure::link(&config.link_base, &token))
 }
-
-const COPY_SCRIPT: &str = "<script>\
-document.querySelectorAll('[data-copy]').forEach(function (button) {\
-button.addEventListener('click', function () {\
-var text = button.getAttribute('data-copy');\
-navigator.clipboard.writeText(text).then(function () {\
-var label = button.textContent;\
-button.textContent = 'Kopiert';\
-setTimeout(function () { button.textContent = label; }, 1500);\
-});});});\
-</script>";
 
 #[cfg(test)]
 mod tests {

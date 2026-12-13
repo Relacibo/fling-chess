@@ -19,6 +19,8 @@ fling-protocol = { path = "../protocol" }
 base64 = "0.22"
 hmac = "0.12"
 sha2 = "0.10"
+# OS randomness for admin API keys; already in the lock file through sqlx
+getrandom = "0.2"
 # GitHub OAuth and the numeric id behind a username; same version/features as
 # the matchmaker, so the workspace links one copy
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

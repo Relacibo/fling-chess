@@ -15,6 +15,7 @@
 
 mod admins;
 mod invites;
+mod keys;
 mod measurements;
 
 use std::collections::HashMap;
@@ -249,6 +250,7 @@ pub fn router(state: Admin) -> Router {
   Router::new()
     .route("/admin", get(index))
     .merge(invites::router())
+    .merge(keys::router())
     .merge(measurements::router())
     .merge(admins::router())
     .route_layer(middleware::from_fn_with_state(state.clone(), require_admin))
@@ -318,9 +320,10 @@ fn forbidden(session: &Session) -> Response {
  * layout
  * ------------------------------------------------------------------ */
 
-const NAV: [html::NavItem; 2] = [
+const NAV: [html::NavItem; 3] = [
   ("measurements", "/admin/invites", "Messungen"),
   ("admins", "/admin/admins", "Admins"),
+  ("keys", "/admin/keys", "Schlüssel"),
 ];
 
 /// The two pages of the "Messungen" area, as a tab row below the header.
@@ -328,6 +331,29 @@ const MEASURE_TABS: [html::NavItem; 2] = [
   ("invites", "/admin/invites", "Einladungen"),
   ("measurements", "/admin/measurements", "Ergebnisse"),
 ];
+
+/// A read-only value with a "Kopieren" button — invite links and API keys.
+/// The button needs [`COPY_SCRIPT`] on the same page.
+pub fn copy_row(value: &str) -> String {
+  format!(
+    "<div class=\"copyrow\"><input type=\"text\" readonly value=\"{value}\" \
+     onclick=\"this.select()\"><button type=\"button\" data-copy=\"{value}\">Kopieren</button></div>",
+    value = html::escape(value),
+  )
+}
+
+/// The one piece of JavaScript the admin pages use: copy the value of the
+/// neighbouring field and flash the label.
+pub const COPY_SCRIPT: &str = "<script>\
+document.querySelectorAll('[data-copy]').forEach(function (button) {\
+button.addEventListener('click', function () {\
+var text = button.getAttribute('data-copy');\
+navigator.clipboard.writeText(text).then(function () {\
+var label = button.textContent;\
+button.textContent = 'Kopiert';\
+setTimeout(function () { button.textContent = label; }, 1500);\
+});});});\
+</script>";
 
 /// A page with navigation — the one layout every area uses.
 pub fn render(session: &Session, active: &str, title: &str, body: &str) -> Html<String> {

@@ -66,6 +66,22 @@ pub fn link_base() -> String {
     .to_string()
 }
 
+/// The token of an invite: signed with the `"invite"` key, so the upload route
+/// accepts it without a lookup. `None` without a real `INVITE_SECRET` — then no
+/// invite can be created either.
+pub fn signed_token(secret: Option<&[u8]>, invite: &MeasureInvite) -> Option<String> {
+  let secret = secret?;
+  Some(fling_protocol::sign_invite(
+    secret,
+    &fling_protocol::Invite::Measure(invite.clone()),
+  ))
+}
+
+/// The complete link the invited person opens; `None` like [`signed_token`].
+pub fn invite_link(secret: Option<&[u8]>, base: &str, invite: &MeasureInvite) -> Option<String> {
+  Some(link(base, &signed_token(secret, invite)?))
+}
+
 /// The link the test person opens.
 pub fn link(base: &str, token: &str) -> String {
   format!("{base}/measure/?invite={token}")
