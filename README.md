@@ -266,9 +266,9 @@ Tickets liegen pro Spiel **und Sitz** in `localStorage`; `sessionStorage` merkt
 sich den Sitz des Tabs, damit ein Reload dorthin zurückkommt. Sie stehen nie in
 der Adresszeile des Erstellers.
 
-Gezogen wird per Wurf: schnelle Wischbewegung = Wurf, langsames Ziehen =
-präziser Drop auf das Feld unter dem Cursor. Eine Flugbahn-Vorschau gibt es
-nicht. Die Zug-Hinweise (`?hints=1`) gelten auch hier. Der eigene Wurf wird
+Gezogen wird nur per Wurf: eine Wischbewegung, losgelassen wird spätestens
+nach **250 ms** (oder am Wischlimit). Klicks und langsame Züge bewegen nichts,
+eine Flugbahn-Vorschau gibt es nicht. Die Zug-Hinweise (`?hints=1`) gelten auch hier. Der eigene Wurf wird
 sofort lokal animiert, die Bestätigung des Servers holt den Stand danach per
 FEN nach; der gegnerische Wurf wird aus `last.from/vx/vy` nachgespielt.
 
@@ -281,6 +281,8 @@ dieselbe Bahn rechnen:
 | Max. Wischweg | **0,5 Felder**, danach wird automatisch losgelassen |
 | Reibung | **0,1** |
 | Flugbahn-Vorschau | aus |
+| Wurf-Frist | **250 ms** ab Greifen; danach wird automatisch mit der aktuellen
+  Geschwindigkeit losgelassen |
 
 ### Regeln
 
@@ -293,6 +295,14 @@ dieselbe Bahn rechnen:
   Ruhe (zu kurz, zu weit, an einer Wand), rutscht die Figur zurück und du darfst
   erneut werfen — nur die eigene Uhr läuft weiter. So bestraft ein schlechter
   Wurf nicht zusätzlich mit Zugverlust.
+- **Barriere (Verteidigung).** Wer **nicht** am Zug ist, darf während des
+  gegnerischen Zuges per Drag eine Barriere ziehen: entweder eine Kante
+  zwischen zwei Ecken eines Feldes (horizontal/vertikal) oder eine Diagonale
+  zwischen zwei diagonal benachbarten Feldmittelpunkten. Sie erscheint beim
+  Gegner erst beim Loslassen. Ein Wurf prallt daran ab, ohne Geschwindigkeit zu
+  verlieren (der Geschwindigkeitsvektor wird negiert). Pro gegnerischem Zug
+  gibt es eine Barriere; neu ziehen ersetzt sie. Sie verschwindet, sobald der
+  Zug ausgeführt ist (nicht bei einem Fehlwurf).
 - **Beförderung wie bei Lichess.** Erreicht ein Bauer die letzte Reihe, wartet
   der Zug: Auf dem Zielfeld erscheint die Auswahl Dame/Turm/Läufer/Springer,
   erst danach ist der Gegner dran. In der FEN steht der Bauer bis zur Auswahl
@@ -325,7 +335,9 @@ Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state
   "result": null,
   "clock": { "w": 60000, "b": 60000 },
   "last": { "from": 52, "to": 36, "vx": 0, "vy": -9.88, "thrown": true, "ts": 1765... },
-  "promotion": null
+  "promotion": null,
+  "rematch": { "w": false, "b": false },
+  "barrier": null
 }
 ```
 
@@ -334,6 +346,11 @@ Server → Client   {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state
 oder blockiert wurde; `last` ist `null` vor dem ersten Zug. `promotion` ist
 entweder `null` oder `{"from":52,"to":4,"color":"w"}`: dann wartet der Zug auf
 ein `promote` des Spielers, dessen Farbe dort steht.
+
+`barrier` ist `null` oder `{"x1":4,"y1":5,"x2":5,"y2":5}` (Felder 0..8) — die
+Barriere der aktuellen Verteidigung. `{"type":"barrier","x1":…,"y1":…,"x2":…,"y2":…}`
+setzt sie (nur der Verteidiger, nur eine pro Zug), `{"type":"rematch"}` stimmt
+einer Revanche zu.
 
 `{"type":"promote","piece":"n"}` gilt nur für den ausstehenden Zug; die FEN
 zeigt den Bauern bis dahin noch auf `from`. Falscher Sitz, falscher Zug oder

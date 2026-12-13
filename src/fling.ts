@@ -51,6 +51,14 @@ export type FlightOutcome =
   | { kind: 'blocked' }
   | { kind: 'miss' };
 
+/** A barrier line in board units (0..8). */
+export interface BarrierLine {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
 export interface FlightOptions {
   /** Start square; the piece flies over it (it is its own square). */
   from: number;
@@ -65,9 +73,34 @@ export interface FlightOptions {
   occupants: readonly (Color | null)[];
   /** Color of the thrown piece. */
   moverColor: Color;
+  /** Barrier lines the piece bounces off (velocity is negated). */
+  barriers?: readonly BarrierLine[];
 }
 
 export const speedOf = (vx: number, vy: number): number => Math.sqrt(vx * vx + vy * vy);
+
+/** Do two line segments cross? Endpoints touching count as "no". */
+export function segmentsCross(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  cx: number,
+  cy: number,
+  dx: number,
+  dy: number,
+): boolean {
+  const orient = (px: number, py: number, qx: number, qy: number, rx: number, ry: number): number =>
+    (qx - px) * (ry - py) - (qy - py) * (rx - px);
+  const d1 = orient(ax, ay, bx, by, cx, cy);
+  const d2 = orient(ax, ay, bx, by, dx, dy);
+  const d3 = orient(cx, cy, dx, dy, ax, ay);
+  const d4 = orient(cx, cy, dx, dy, bx, by);
+  return (
+    ((d1 > 0 && d2 < 0) || (d1 < 0 && d2 > 0)) &&
+    ((d3 > 0 && d4 < 0) || (d3 < 0 && d4 > 0))
+  );
+}
 
 /** Deceleration in squares per second squared. */
 export const decelerationOf = (friction: number): number =>
@@ -138,6 +171,7 @@ export class Flight {
   readonly targets: readonly number[];
   readonly occupants: readonly (Color | null)[];
   readonly moverColor: Color;
+  readonly barriers: readonly BarrierLine[];
 
   x: number;
   y: number;
@@ -153,6 +187,7 @@ export class Flight {
     this.targets = options.targets;
     this.occupants = options.occupants;
     this.moverColor = options.moverColor;
+    this.barriers = options.barriers ?? [];
     const center = centerOf(options.from);
     this.x = center.x;
     this.y = center.y;
@@ -195,8 +230,35 @@ export class Flight {
       this.vy = (this.vy / speed) * next;
     }
 
+    const previousX = this.x;
+    const previousY = this.y;
     this.x += this.vx * substep;
     this.y += this.vy * substep;
+
+    // A barrier bounces the piece straight back: the velocity is negated and
+    // the speed stays the same.
+    for (const barrier of this.barriers) {
+      if (
+        segmentsCross(
+          previousX,
+          previousY,
+          this.x,
+          this.y,
+          barrier.x1,
+          barrier.y1,
+          barrier.x2,
+          barrier.y2,
+        )
+      ) {
+        this.x = previousX;
+        this.y = previousY;
+        this.vx = -this.vx;
+        this.vy = -this.vy;
+        this.x += this.vx * 0.000001;
+        this.y += this.vy * 0.000001;
+        break;
+      }
+    }
 
     if (this.x < FLING_MIN_CENTER) {
       this.x = FLING_MIN_CENTER;

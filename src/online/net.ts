@@ -6,6 +6,7 @@
  *                     {"type":"drop","from":<sq>,"to":<sq>}
  *                     {"type":"promote","piece":"q"|"r"|"b"|"n"}
  *                     {"type":"rematch"}
+ *                     {"type":"barrier","x1":<f>,"y1":<f>,"x2":<f>,"y2":<f>}
  *                     {"type":"ping"}
  *   server -> client  {"type":"welcome","seat":"w"|"b"|"spec","game":"<id>","state":{...}}
  *                     {"type":"state", ...}
@@ -13,6 +14,8 @@
  *                     {"type":"error","message":"..."}
  *                     {"type":"pong"}
  */
+
+import type { BarrierLine } from '../fling';
 
 export type ServerSeat = 'w' | 'b' | 'spec';
 
@@ -42,6 +45,8 @@ export interface ServerState {
   promotion: ServerPromotion | null;
   /** Both sides must agree before the game restarts. */
   rematch: { w: boolean; b: boolean };
+  /** The defender's barrier for this turn, `null` when none. */
+  barrier: BarrierLine | null;
 }
 
 export type ServerMessage =
@@ -254,6 +259,17 @@ export class Connection {
   /** Votes for a rematch after the game ended. */
   rematch(): boolean {
     return this.send({ type: 'rematch' });
+  }
+
+  /** Draws the barrier for this defensive turn. */
+  barrier(line: BarrierLine): boolean {
+    return this.send({
+      type: 'barrier',
+      x1: line.x1,
+      y1: line.y1,
+      x2: line.x2,
+      y2: line.y2,
+    });
   }
 
   ping(): boolean {

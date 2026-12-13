@@ -368,6 +368,27 @@ fn handle_client_message(game: &Game, connection: u64, seat: Seat, value: &Value
       }
       game.promote(connection, seat, kind).err().map(|message| error_json(&message))
     }
+    "barrier" => {
+      let number = |key: &str| value.get(key).and_then(Value::as_f64);
+      let (Some(x1), Some(y1), Some(x2), Some(y2)) =
+        (number("x1"), number("y1"), number("x2"), number("y2"))
+      else {
+        return Some(error_json("Barriere braucht x1, y1, x2, y2"));
+      };
+      game
+        .set_barrier(
+          connection,
+          seat,
+          game::Barrier {
+            x1,
+            y1,
+            x2,
+            y2,
+          },
+        )
+        .err()
+        .map(|message| error_json(&message))
+    }
     "rematch" => game
       .rematch(connection, seat)
       .err()

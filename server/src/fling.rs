@@ -34,6 +34,8 @@ pub struct FlightOptions<'a> {
   pub targets: &'a [usize],
   pub occupants: &'a [Option<Color>],
   pub mover_color: Color,
+  /// Barrier segments as `[x1, y1, x2, y2]` in board units.
+  pub barriers: &'a [[f64; 4]],
 }
 
 pub fn speed_of(vx: f64, vy: f64) -> f64 {
@@ -115,6 +117,7 @@ pub struct Flight<'a> {
   pub targets: &'a [usize],
   pub occupants: &'a [Option<Color>],
   pub mover_color: Color,
+  pub barriers: &'a [[f64; 4]],
   pub x: f64,
   pub y: f64,
   pub vx: f64,
@@ -132,6 +135,7 @@ impl<'a> Flight<'a> {
       targets: options.targets,
       occupants: options.occupants,
       mover_color: options.mover_color,
+      barriers: options.barriers,
       x,
       y,
       vx: options.vx,
@@ -182,8 +186,33 @@ impl<'a> Flight<'a> {
       self.vy = (self.vy / speed) * next;
     }
 
+    let previous_x = self.x;
+    let previous_y = self.y;
     self.x += self.vx * substep;
     self.y += self.vy * substep;
+
+    // A barrier bounces the piece straight back: the velocity is negated and
+    // the speed stays the same.
+    for barrier in self.barriers {
+      if segments_cross(
+        previous_x,
+        previous_y,
+        self.x,
+        self.y,
+        barrier[0],
+        barrier[1],
+        barrier[2],
+        barrier[3],
+      ) {
+        self.x = previous_x;
+        self.y = previous_y;
+        self.vx = -self.vx;
+        self.vy = -self.vy;
+        self.x += self.vx * 0.000001;
+        self.y += self.vy * 0.000001;
+        break;
+      }
+    }
 
     if self.x < FLING_MIN_CENTER {
       self.x = FLING_MIN_CENTER;
@@ -223,6 +252,28 @@ impl<'a> Flight<'a> {
   }
 }
 
+/// Do two line segments cross? Endpoints touching count as "no".
+pub fn segments_cross(
+  ax: f64,
+  ay: f64,
+  bx: f64,
+  by: f64,
+  cx: f64,
+  cy: f64,
+  dx: f64,
+  dy: f64,
+) -> bool {
+  fn orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> f64 {
+    (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+  }
+  let d1 = orient(ax, ay, bx, by, cx, cy);
+  let d2 = orient(ax, ay, bx, by, dx, dy);
+  let d3 = orient(cx, cy, dx, dy, ax, ay);
+  let d4 = orient(cx, cy, dx, dy, bx, by);
+  ((d1 > 0.0 && d2 < 0.0) || (d1 < 0.0 && d2 > 0.0))
+    && ((d3 > 0.0 && d4 < 0.0) || (d3 < 0.0 && d4 > 0.0))
+}
+
 /// Runs a throw to its end with the fixed 1/60 s timestep (server + tests).
 pub fn simulate(options: FlightOptions<'_>) -> FlightOutcome {
   let mut flight = Flight::new(options);
@@ -235,7 +286,15 @@ pub fn simulate(options: FlightOptions<'_>) -> FlightOutcome {
 }
 
 /// Resolves a throw for a position: the returned square is a legal destination.
-pub fn resolve(game: &Chess, from: usize, vx: f64, vy: f64, friction: f64) -> (FlightOutcome, Option<usize>) {
+pub fn resolve(
+  game: &Chess,
+  from: usize,
+  vx: f64,
+  vy: f64,
+  friction: f64,
+  barrier: Option<[f64; 4]>,
+) -> (FlightOutcome, Option<usize>) {
+  let barriers: Vec<[f64; 4]> = barrier.into_iter().collect();
   let targets = game.capture_targets(from);
   let occupants = occupants_of(game);
   let mover = match game.squares.get(from).and_then(|square| *square) {
@@ -250,6 +309,7 @@ pub fn resolve(game: &Chess, from: usize, vx: f64, vy: f64, friction: f64) -> (F
     targets: &targets,
     occupants: &occupants,
     mover_color: mover,
+    barriers: &barriers,
   });
   let to = finish_outcome_into_move(game, from, outcome);
   // A "move" outcome must always be a legal move; if it is not, treat it as a miss.
@@ -304,6 +364,8 @@ mod tests {
     vx: f64,
     vy: f64,
     friction: f64,
+    #[serde(default)]
+    barriers: Vec<[f64; 4]>,
     expect: Expect,
   }
 
@@ -327,6 +389,11 @@ mod tests {
         targets: &targets,
         occupants: &occupants,
         mover_color: game.turn,
+        barriers: &fixture
+          .barriers
+          .iter()
+          .map(|b| [b[0], b[1], b[2], b[3]])
+          .collect::<Vec<_>>(),
       });
       let ok = match (outcome, fixture.expect.kind.as_str()) {
         (FlightOutcome::Move { to }, "move") => Some(to) == fixture.expect.to,
@@ -343,6 +410,39 @@ mod tests {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     println!("{} fling fixtures ok", fixtures.len());
+  }
+
+  #[test]
+  fn a_barrier_negates_the_velocity_without_losing_speed() {
+    let targets = [48usize];
+    let occupants = vec![None; 64];
+    let barriers = [[0.0, 6.5, 1.0, 6.5]];
+    let mut flight = Flight::new(FlightOptions {
+      from: 56,
+      vx: 0.0,
+      vy: -8.0,
+      friction: 0.0,
+      targets: &targets,
+      occupants: &occupants,
+      mover_color: Color::White,
+      barriers: &barriers,
+    });
+    let mut bounced = false;
+    let mut before = flight.speed();
+    for _ in 0..50 {
+      before = flight.speed();
+      flight.step(FLING_SUBSTEP);
+      if flight.vy > 0.0 {
+        bounced = true;
+        break;
+      }
+    }
+    assert!(bounced, "the piece did not bounce off the barrier");
+    let after = flight.speed();
+    assert!(
+      (after - before).abs() < 0.2,
+      "the bounce changed the speed: {before} -> {after}"
+    );
   }
 
   #[test]

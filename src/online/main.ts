@@ -395,20 +395,27 @@ const board = new Board(boardEl, {
       ownThrow = false;
     }
   },
-  onDrop: (from: number, to: number) => {
-    if (!connection) return;
-    if (!connection.drop(from, to)) showError('Keine Verbindung zum Server');
-  },
+  onDropBlocked: () => showError('Nur werfen – kurz wischen'),
   canMove: (color: Color) => {
     if (!state || state.status !== 'playing') return false;
     if (state.promotion) return false;
     return seat === color && state.turn === color;
+  },
+  canDrawBarrier: () =>
+    state !== null &&
+    state.status === 'playing' &&
+    seat !== 'spec' &&
+    state.turn !== seat,
+  onBarrier: (barrier) => {
+    if (!connection?.barrier(barrier)) showError('Keine Verbindung zum Server');
   },
 }, {
   showHints: config.showMoveHints,
   // Mode: factor 1, max swipe 0.5 fields, friction 0.1, no trajectory preview.
   friction: 0.1,
   maxGesture: () => 0.5,
+  // A begun fling must be released within 250 ms.
+  flingDeadlineMs: 250,
 });
 
 let connection: Connection | null = null;
@@ -437,6 +444,7 @@ function onWelcome(nextSeat: ServerSeat, _game: string, nextState: ServerState):
   if (nextState.last) shownTs = nextState.last.ts;
   board.setFlipped(nextSeat === 'b');
   gameEl.classList.toggle('is-black', nextSeat === 'b');
+  board.setBarriers(nextState.barrier ? [nextState.barrier] : []);
   state = nextState;
   receivedAt = performance.now();
   board.setPosition(nextState.fen, nextState.last, promotionOverrides(nextState));
@@ -468,6 +476,7 @@ function applyState(next: ServerState): void {
 
   state = next;
   receivedAt = performance.now();
+  board.setBarriers(next.barrier ? [next.barrier] : []);
 
   // The pawn on its way to promotion is still on `from` in the FEN: keep it
   // drawn on the target square until the piece is picked.

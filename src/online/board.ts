@@ -17,6 +17,7 @@ import {
   clampImpulse,
   isThrow,
   trajectoryDistance,
+  type BarrierLine,
   type FlightOutcome,
 } from '../fling';
 
@@ -56,6 +57,8 @@ export interface BoardOptions {
   maxGesture?: () => number;
   /** Live gesture length while dragging (`null` when nothing is held). */
   onGesture?: (used: number | null) => void;
+  /** A begun fling is released automatically after this many ms (0 = never). */
+  flingDeadlineMs?: number;
 }
 
 export interface BoardHooks {
@@ -70,6 +73,10 @@ export interface BoardHooks {
   onDropBlocked?(): void;
   /** May the player move pieces of this color right now? */
   canMove(color: Color): boolean;
+  /** May the player draw a barrier right now (they are the defender)? */
+  canDrawBarrier?(): boolean;
+  /** A barrier was drawn and released. */
+  onBarrier?(barrier: BarrierLine): void;
 }
 
 interface Selection {
@@ -126,6 +133,13 @@ export class Board {
   private trajectoryEl: SVGGElement;
   private trajectoryLine: SVGPathElement;
   private trajectoryDot: SVGCircleElement;
+  private barriersEl: SVGGElement;
+  private barrierPreviewEl: SVGLineElement;
+  private barriers: readonly BarrierLine[] = [];
+  private barrierDrag: { pointerId: number; sx: number; sy: number; ex: number; ey: number } | null =
+    null;
+  private flingDeadlineMs: number;
+  private deadlineTimer = 0;
   private squareEls: HTMLDivElement[] = [];
   private pieceEls = new Map<number, HTMLDivElement>();
   private targets = new Map<number, Move[]>();
@@ -146,11 +160,14 @@ export class Board {
     this.factor = options.factor ?? null;
     this.maxGesture = options.maxGesture ?? null;
     this.onGesture = options.onGesture ?? null;
+    this.flingDeadlineMs = options.flingDeadlineMs ?? 0;
     root.innerHTML = `
       <div class="squares"></div>
       <div class="pieces"></div>
       <svg class="overlay" viewBox="0 0 8 8" aria-hidden="true">
         <g class="hints"></g>
+        <g class="barriers"></g>
+        <line class="barrier-preview is-hidden" />
         <g class="trajectory is-hidden">
           <path class="trajectory-line" />
           <circle class="trajectory-dot" r="0.11" />
@@ -164,6 +181,8 @@ export class Board {
     this.trajectoryEl = root.querySelector<SVGGElement>('.trajectory')!;
     this.trajectoryLine = root.querySelector<SVGPathElement>('.trajectory-line')!;
     this.trajectoryDot = root.querySelector<SVGCircleElement>('.trajectory-dot')!;
+    this.barriersEl = root.querySelector<SVGGElement>('.barriers')!;
+    this.barrierPreviewEl = root.querySelector<SVGLineElement>('.barrier-preview')!;
 
     for (let square = 0; square < 64; square++) {
       const div = document.createElement('div');
@@ -176,7 +195,11 @@ export class Board {
     root.addEventListener('pointerdown', (event) => this.onPointerDown(event));
     root.addEventListener('pointermove', (event) => this.onPointerMove(event));
     root.addEventListener('pointerup', (event) => this.onPointerUp(event));
-    root.addEventListener('pointercancel', () => this.clearSelection());
+    root.addEventListener('pointercancel', () => {
+      this.clearSelection();
+      this.barrierDrag = null;
+      this.barrierPreviewEl.classList.add('is-hidden');
+    });
     root.addEventListener('contextmenu', (event) => {
       event.preventDefault();
       this.clearSelection();
@@ -227,6 +250,48 @@ export class Board {
   setShowHints(show: boolean): void {
     this.showHints = show;
     if (!show) this.clearHints();
+  }
+
+  /** Barrier lines of the current turn. */
+  setBarriers(barriers: readonly BarrierLine[]): void {
+    this.barriers = barriers;
+    this.barriersEl.replaceChildren();
+    for (const barrier of barriers) {
+      const line = document.createElementNS('http://www.w3.org/2000/svg', 'line');
+      line.setAttribute('class', 'barrier');
+      line.setAttribute('x1', String(barrier.x1));
+      line.setAttribute('y1', String(barrier.y1));
+      line.setAttribute('x2', String(barrier.x2));
+      line.setAttribute('y2', String(barrier.y2));
+      this.barriersEl.append(line);
+    }
+  }
+
+  private updateBarrierPreview(): void {
+    const drag = this.barrierDrag;
+    if (!drag) return;
+    const snapped = snapBarrier(drag.sx, drag.sy, drag.ex, drag.ey);
+    if (!snapped) {
+      this.barrierPreviewEl.classList.add('is-hidden');
+      return;
+    }
+    this.barrierPreviewEl.setAttribute('x1', String(snapped.x1));
+    this.barrierPreviewEl.setAttribute('y1', String(snapped.y1));
+    this.barrierPreviewEl.setAttribute('x2', String(snapped.x2));
+    this.barrierPreviewEl.setAttribute('y2', String(snapped.y2));
+    this.barrierPreviewEl.classList.remove('is-hidden');
+  }
+
+  private finishBarrier(): void {
+    const drag = this.barrierDrag;
+    this.barrierDrag = null;
+    this.barrierPreviewEl.classList.add('is-hidden');
+    if (!drag) return;
+    if (drag.pointerId !== null && this.el.hasPointerCapture(drag.pointerId)) {
+      this.el.releasePointerCapture(drag.pointerId);
+    }
+    const snapped = snapBarrier(drag.sx, drag.sy, drag.ex, drag.ey);
+    if (snapped) this.hooks.onBarrier?.(snapped);
   }
 
   /** Show the dashed throw preview while dragging (sandbox). */
@@ -286,6 +351,7 @@ export class Board {
         targets: last.to === null ? [] : [last.to],
         occupants,
         moverColor: mover.color,
+        barriers: this.barriers,
       }),
       () => {
         this.setPosition(fen, last, final);
@@ -323,6 +389,7 @@ export class Board {
         targets,
         occupants,
         moverColor: mover.color,
+        barriers: this.barriers,
       }),
       done,
     );
@@ -464,9 +531,22 @@ export class Board {
     if (event.pointerType === 'mouse' && event.button !== 0) return;
     this.refreshRect();
     this.lastPointer = { x: event.clientX, y: event.clientY };
-    const { square } = this.boardUnits(event.clientX, event.clientY);
+    const { square, x, y } = this.boardUnits(event.clientX, event.clientY);
     if (square === null) return;
     const piece = this.game.squares[square];
+
+    // The defender draws a barrier instead of moving a piece.
+    if (!this.selection && !this.barrierDrag && this.hooks.canDrawBarrier?.()) {
+      event.preventDefault();
+      this.barrierDrag = { pointerId: event.pointerId, sx: x, sy: y, ex: x, ey: y };
+      try {
+        this.el.setPointerCapture(event.pointerId);
+      } catch {
+        // synthetic events have no active pointer to capture
+      }
+      this.updateBarrierPreview();
+      return;
+    }
 
     if (this.selection) {
       const move = this.pickMove(this.selection.moves, square);
@@ -506,7 +586,11 @@ export class Board {
       lastUnitX: start.x,
       lastUnitY: start.y,
     };
-    this.el.setPointerCapture(event.pointerId);
+    try {
+      this.el.setPointerCapture(event.pointerId);
+    } catch {
+      // synthetic events have no active pointer to capture
+    }
     this.squareEls[square].classList.add('origin');
     this.pieceEls.get(square)?.classList.add('ghost');
     if (this.showHints) this.drawHints(moves);
@@ -515,11 +599,23 @@ export class Board {
     this.onGesture?.(0);
     this.startAimLoop();
     this.updateCursor(event.clientX, event.clientY);
+    if (this.flingDeadlineMs > 0) {
+      // Like the gesture length cap: release the piece with the current
+      // velocity instead of cancelling the throw.
+      this.deadlineTimer = window.setTimeout(() => {
+        this.deadlineTimer = 0;
+        if (this.selection) this.finishDrag();
+      }, this.flingDeadlineMs);
+    }
   }
 
   private clearSelection(): void {
     const selection = this.selection;
     this.selection = null;
+    if (this.deadlineTimer) {
+      window.clearTimeout(this.deadlineTimer);
+      this.deadlineTimer = 0;
+    }
     this.stopAimLoop();
     this.onGesture?.(null);
     this.clearHints();
@@ -537,6 +633,15 @@ export class Board {
   private onPointerMove(event: PointerEvent): void {
     this.lastPointer = { x: event.clientX, y: event.clientY };
     this.updateCursor(event.clientX, event.clientY);
+
+    const barrier = this.barrierDrag;
+    if (barrier && barrier.pointerId === event.pointerId) {
+      const { x, y } = this.boardUnits(event.clientX, event.clientY);
+      barrier.ex = Math.min(8, Math.max(0, x));
+      barrier.ey = Math.min(8, Math.max(0, y));
+      this.updateBarrierPreview();
+      return;
+    }
 
     const selection = this.selection;
     if (!selection || this.busy || selection.pointerId !== event.pointerId) return;
@@ -613,6 +718,13 @@ export class Board {
   }
 
   private onPointerUp(event: PointerEvent): void {
+    if (this.barrierDrag && this.barrierDrag.pointerId === event.pointerId) {
+      const { x, y } = this.boardUnits(event.clientX, event.clientY);
+      this.barrierDrag.ex = Math.min(8, Math.max(0, x));
+      this.barrierDrag.ey = Math.min(8, Math.max(0, y));
+      this.finishBarrier();
+      return;
+    }
     const selection = this.selection;
     if (!selection || selection.pointerId !== event.pointerId) return;
     this.lastPointer = { x: event.clientX, y: event.clientY };
@@ -743,6 +855,40 @@ function createPiece(type: PieceType, color: Color): HTMLDivElement {
   el.dataset.color = color;
   el.innerHTML = `<span>${GLYPH[type]}</span>`;
   return el;
+}
+
+/**
+ * Snaps a barrier gesture to the allowed shapes: an axis edge between two
+ * corners of one square, or a diagonal between two diagonally adjacent centers.
+ */
+function snapBarrier(sx: number, sy: number, ex: number, ey: number): BarrierLine | null {
+  const dx = ex - sx;
+  const dy = ey - sy;
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (Math.max(adx, ady) < 0.35) return null;
+  const signX = dx >= 0 ? 1 : -1;
+  const signY = dy >= 0 ? 1 : -1;
+
+  if (adx > ady * 2) {
+    const y = Math.min(8, Math.max(0, Math.round((sy + ey) / 2)));
+    const base = Math.round(sx);
+    const x1 = signX > 0 ? Math.min(7, Math.max(0, base)) : Math.min(8, Math.max(1, base));
+    return { x1, y1: y, x2: x1 + signX, y2: y };
+  }
+  if (ady > adx * 2) {
+    const x = Math.min(8, Math.max(0, Math.round((sx + ex) / 2)));
+    const base = Math.round(sy);
+    const y1 = signY > 0 ? Math.min(7, Math.max(0, base)) : Math.min(8, Math.max(1, base));
+    return { x1: x, y1, x2: x, y2: y1 + signY };
+  }
+
+  const fx = Math.min(7, Math.max(0, Math.floor(sx)));
+  const fy = Math.min(7, Math.max(0, Math.floor(sy)));
+  const tx = fx + signX;
+  const ty = fy + signY;
+  if (tx < 0 || tx > 7 || ty < 0 || ty > 7) return null;
+  return { x1: fx + 0.5, y1: fy + 0.5, x2: tx + 0.5, y2: ty + 0.5 };
 }
 
 function groupMoves(moves: Move[]): Map<number, Move[]> {

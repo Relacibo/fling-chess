@@ -245,6 +245,37 @@ async function main() {
   );
   reloaded.close();
 
+  // ---- barrier: the defender draws, the throw bounces off ----
+  const created2 = await fetch(`${BASE}/api/games`, { method: 'POST' });
+  const { id: barrierId } = await created2.json();
+  const white2 = await connectSeat(barrierId, 'w');
+  await white2.next(byType('welcome'));
+  const black2 = await connectSeat(barrierId, 'b');
+  await black2.next(byType('welcome'));
+  await white2.next(stateWith((state) => state.status === 'playing'));
+
+  black2.send({ type: 'barrier', x1: 4, y1: 5, x2: 5, y2: 5 });
+  const drawn = await white2.next(stateWith((state) => state.barrier !== null));
+  check(drawn.barrier.x1 === 4 && drawn.barrier.y2 === 5, 'the defender drew a barrier');
+  check(drawn.turn === 'w', 'the barrier did not change the turn');
+
+  white2.send({ type: 'barrier', x1: 0, y1: 5, x2: 1, y2: 5 });
+  const barrierRefused = await white2.next(byType('error'));
+  check(
+    barrierRefused.message === 'Barrieren nur in der Verteidigung',
+    'the attacker may not draw a barrier',
+  );
+
+  // without the barrier e2-e4 lands on e4; the barrier reflects it onto e3
+  white2.send({ type: 'throw', from: 52, vx: 0, vy: -9.88 });
+  const bounced = await white2.next(
+    stateWith((state) => state.last !== null && state.last.from === 52),
+  );
+  check(bounced.last.to === 44, `the throw bounced onto e3 (got ${bounced.last.to})`);
+  check(bounced.barrier === null, 'the barrier goes with the turn');
+  white2.close();
+  black2.close();
+
   for (const client of [white, spectator]) client.close();
 
   if (spawned) {

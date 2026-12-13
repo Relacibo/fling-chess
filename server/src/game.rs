@@ -61,6 +61,16 @@ pub struct Clock {
   pub b: i64,
 }
 
+/// A barrier the defender drew: a line in board units (0..8). Axis-aligned
+/// edges run corner to corner of one square; diagonals run center to center.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct Barrier {
+  pub x1: f64,
+  pub y1: f64,
+  pub x2: f64,
+  pub y2: f64,
+}
+
 /// Who already asked for a rematch after the game ended.
 #[derive(Clone, Copy, Debug, Serialize)]
 pub struct Rematch {
@@ -87,6 +97,7 @@ pub struct State {
   pub last: Option<Last>,
   pub promotion: Option<Pending>,
   pub rematch: Rematch,
+  pub barrier: Option<Barrier>,
 }
 
 pub struct Inner {
@@ -99,6 +110,8 @@ pub struct Inner {
   promotion: Option<Pending>,
   /// Both sides must agree before the game restarts.
   rematch: [bool; 2],
+  /// The defender may draw one barrier per opposing turn.
+  barrier: Option<Barrier>,
   /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
   /// A seat counts as taken once somebody connected with its ticket, even if
@@ -142,6 +155,7 @@ impl Game {
         last: None,
         promotion: None,
         rematch: [false, false],
+        barrier: None,
         seats: [None, None],
         joined: [false, false],
       }),
@@ -254,6 +268,21 @@ impl Game {
     result
   }
 
+  /// Draws the barrier for this defensive turn (replacing an earlier one).
+  pub fn set_barrier(
+    &self,
+    connection: u64,
+    seat: Seat,
+    barrier: Barrier,
+  ) -> Result<(), String> {
+    let result = {
+      let mut inner = self.lock();
+      inner.draw_barrier(connection, seat, barrier)
+    };
+    self.broadcast();
+    result
+  }
+
   /// Votes for a rematch. Both seats must vote; then the game restarts in
   /// place (same seats, same game id, colours stay).
   pub fn rematch(&self, connection: u64, seat: Seat) -> Result<(), String> {
@@ -322,6 +351,7 @@ impl Inner {
         w: self.rematch[0],
         b: self.rematch[1],
       },
+      barrier: self.barrier,
     }
   }
 
@@ -345,6 +375,32 @@ impl Inner {
     if self.chess.turn != color {
       return Err("Du bist nicht am Zug".to_string());
     }
+    Ok(())
+  }
+
+  fn draw_barrier(
+    &mut self,
+    connection: u64,
+    seat: Seat,
+    barrier: Barrier,
+  ) -> Result<(), String> {
+    let Some(color) = seat.color() else {
+      return Err("Zuschauer können keine Barriere ziehen".to_string());
+    };
+    let index = if color == Color::White { 0 } else { 1 };
+    if self.seats[index] != Some(connection) {
+      return Err("Dieser Sitz ist woanders verbunden".to_string());
+    }
+    if self.status != Status::Playing {
+      return Err("Die Partie läuft nicht".to_string());
+    }
+    if self.chess.turn == color {
+      return Err("Barrieren nur in der Verteidigung".to_string());
+    }
+    if !barrier_shape_ok(&barrier) {
+      return Err("Ungültige Barriere".to_string());
+    }
+    self.barrier = Some(barrier);
     Ok(())
   }
 
@@ -376,6 +432,7 @@ impl Inner {
     self.last = None;
     self.promotion = None;
     self.rematch = [false, false];
+    self.barrier = None;
   }
 
   /// Subtracts the time since the last message from the side to move.
@@ -404,6 +461,7 @@ impl Inner {
   fn finish_move(&mut self) {
     self.turn_started = Some(Instant::now());
     self.promotion = None;
+    self.barrier = None;
     if self.chess.king_square(self.chess.turn).is_none() {
       self.status = Status::Over;
       self.result = Some(
@@ -451,7 +509,8 @@ fn throw_into(
     return Err("Zu schwach geworfen".to_string());
   }
 
-  let (_, to) = fling::resolve(&inner.chess, from, vx, vy, FRICTION);
+  let barrier = inner.barrier.map(|b| [b.x1, b.y1, b.x2, b.y2]);
+  let (_, to) = fling::resolve(&inner.chess, from, vx, vy, FRICTION, barrier);
   match to {
     Some(to) => {
       let promotes = inner
@@ -486,6 +545,38 @@ fn throw_into(
     ts: epoch_ms(),
   });
   Ok(())
+}
+
+/// Axis edge (corner to corner of one square) or diagonal between two
+/// diagonally adjacent centers — nothing else.
+fn barrier_shape_ok(barrier: &Barrier) -> bool {
+  let coords = [barrier.x1, barrier.y1, barrier.x2, barrier.y2];
+  if coords
+    .iter()
+    .any(|value| !value.is_finite() || *value < 0.0 || *value > 8.0)
+  {
+    return false;
+  }
+  let dx = barrier.x2 - barrier.x1;
+  let dy = barrier.y2 - barrier.y1;
+  let is_int = |value: f64| (value - value.round()).abs() < 1e-9;
+  let is_center = |value: f64| (value - value.floor() - 0.5).abs() < 1e-9;
+
+  if is_int(barrier.x1)
+    && is_int(barrier.y1)
+    && is_int(barrier.x2)
+    && is_int(barrier.y2)
+  {
+    return (dx.abs() == 1.0 && dy == 0.0) || (dy.abs() == 1.0 && dx == 0.0);
+  }
+  if is_center(barrier.x1)
+    && is_center(barrier.y1)
+    && is_center(barrier.x2)
+    && is_center(barrier.y2)
+  {
+    return dx.abs() == 1.0 && dy.abs() == 1.0;
+  }
+  false
 }
 
 fn promote_into(
@@ -722,6 +813,51 @@ mod tests {
     assert_eq!(state.status, Status::Over);
     assert_eq!(state.result.as_deref(), Some("1-0"));
     assert!(!state.fen.contains('k'), "{}", state.fen);
+  }
+
+  #[test]
+  fn only_the_defender_may_draw_one_barrier_per_turn() {
+    let game = game_with_two_players();
+    let edge = Barrier {
+      x1: 3.0,
+      y1: 3.0,
+      x2: 4.0,
+      y2: 3.0,
+    };
+    assert_eq!(
+      game.set_barrier(1, Seat::W, edge).unwrap_err(),
+      "Barrieren nur in der Verteidigung"
+    );
+    game.set_barrier(2, Seat::B, edge).expect("black defends");
+
+    let diagonal = Barrier {
+      x1: 2.5,
+      y1: 2.5,
+      x2: 3.5,
+      y2: 3.5,
+    };
+    game.set_barrier(2, Seat::B, diagonal).expect("redraw replaces");
+    let drawn = game.state().barrier.expect("barrier");
+    assert_eq!((drawn.x1, drawn.y1), (2.5, 2.5));
+
+    game.drop(1, Seat::W, 52, 36).expect("e2e4");
+    let state = game.state();
+    assert!(state.barrier.is_none(), "the barrier goes with the turn");
+    assert_eq!(state.turn, "b");
+  }
+
+  #[test]
+  fn a_barrier_must_be_an_edge_or_a_center_diagonal() {
+    let game = game_with_two_players();
+    let bad = [
+      Barrier { x1: 0.2, y1: 3.0, x2: 1.0, y2: 3.0 },
+      Barrier { x1: 3.0, y1: 3.0, x2: 5.0, y2: 3.0 },
+      Barrier { x1: 3.5, y1: 3.5, x2: 3.5, y2: 4.5 },
+      Barrier { x1: -1.0, y1: 3.0, x2: 0.0, y2: 3.0 },
+    ];
+    for barrier in bad {
+      assert!(game.set_barrier(2, Seat::B, barrier).is_err(), "{barrier:?}");
+    }
   }
 
   #[test]
