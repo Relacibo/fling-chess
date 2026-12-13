@@ -236,13 +236,27 @@ ARROW_CHESS_SERVER=http://127.0.0.1:8098 npm run dev
 
 ### Spielen
 
-`/online.html` ohne Parameter zeigt die Lobby: **Neues Spiel** legt eine Partie
-an (`POST /api/games`) und **setzt dich direkt auf den ersten Platz (Weiß)** —
-im Kopf des Bretts steht dann „Link kopieren“. Wer den Link zuerst öffnet,
-spielt **Schwarz**, jedes weitere Fenster schaut nur zu. Beide Seiten haben
+`/online.html` ohne Parameter zeigt die Lobby mit zwei Wegen ins Spiel:
+
+- **Gegner einladen:** `POST /api/rooms` beim Matchmaker legt eine Partie an,
+  du bekommst den **weißen** Sitz und einen Link, der den **schwarzen** Sitz
+  enthält („Link kopieren“ im Kopf des Bretts). Wer den Link öffnet, spielt
+  Schwarz; jedes weitere Fenster ohne Ticket schaut zu.
+- **Zufälliger Gegner:** `WS /queue` beim Matchmaker; sobald zwei warten,
+  paart er sie und schickt beiden einen fertigen Sitz zurück.
+
+Nach der Partie bleiben beide Wege direkt erreichbar („Neues Spiel“ /
+„Zufälliger Gegner“ unter dem Brett); „Lobby“ führt zurück. Beide Seiten haben
 **1:00 Minute** Bedenkzeit ohne Inkrement; die Uhr läuft serverseitig, angezeigt
 wird sie lokal mitgezählt. Solange der zweite Spieler fehlt, steht „Warte auf
 Gegner“.
+
+Sitze werden nicht mehr nach „wer zuerst verbindet“ vergeben, sondern über
+**signierte Tickets**: Der Matchmaker signiert `{game, seat, exp}` mit
+`TICKET_SECRET`, der Spielserver prüft nur. Ein Ticket ist ein Sitz-Ausweis —
+Reload mit demselben Ticket verbindet denselben Sitz (der alte Socket verliert
+ihn). Tickets stehen im Challenge-Link bzw. in `sessionStorage`, nicht in der
+Adresszeile des Erstellers.
 
 Gezogen wird per Wurf: schnelle Wischbewegung = Wurf, langsames Ziehen =
 präziser Drop auf das Feld unter dem Cursor. Eine Flugbahn-Vorschau gibt es
@@ -314,16 +328,28 @@ ein `promote` des Spielers, dessen Farbe dort steht.
 zeigt den Bauern bis dahin noch auf `from`. Falscher Sitz, falscher Zug oder
 Unsinn im JSON kommen als `{"type":"error"}` zurück.
 
-HTTP: `POST /api/games` → `{"id":"..."}`, `GET /api/games/:id` →
-`{"id":"...","state":{...}}` (404 wenn unbekannt).
+HTTP am Spielserver: `POST /api/games` → `{"id":"..."}` (intern, braucht
+`X-Internal-Secret`, wenn `INTERNAL_SECRET` gesetzt ist), `GET /api/games/:id` →
+`{"id":"...","state":{...}}` (404 wenn unbekannt), `GET /api/health`.
+
+Matchmaker (eigener Prozess, öffentlich unter `/api` und `/queue`):
+
+```
+POST /api/rooms   → {"game":"...","seat":"w","ws":"wss://…/ws/<id>?ticket=…",
+                     "link":"https://…/online.html?g=<id>&t=<schwarzes Ticket>"}
+GET  /api/health  → {"ok":true,"queued":<n>}
+WS   /queue       → {"type":"matched","game":"…","seat":"w"|"b","ws":"wss://…"}
+                    {"type":"error","message":"…"}
+```
 
 ### Tests
 
 ```bash
-npm run flights                       # Wurf-Fixtures in TypeScript
-cargo test --manifest-path server/Cargo.toml   # Perft, Fixtures, Spiel-Logik
-npm run build                         # Typecheck + Build beider Seiten
-node scripts/ws-smoke.mjs             # Ende-zu-Ende über zwei Sockets
+npm run flights          # Wurf-Fixtures in TypeScript
+cargo test --workspace   # Perft, Fixtures, Spiel-Logik, Tickets
+npm run build            # Typecheck + Build aller Seiten
+npm run smoke            # Spielserver: Sitze, Wurf, Fehlwurf, Reconnect
+npm run smoke:mm         # Matchmaker: Room-Link und Zufalls-Queue
 ```
 
 `scripts/ws-smoke.mjs` startet sich den Server selbst auf Port 8099, legt eine
@@ -337,10 +363,11 @@ und dass ein Drop von Schwarz ankommt.
   Authentifizierung: wer den Link hat, kann mitspielen. Ein Neustart des Servers
   löscht alle Partien — ein alter Link öffnet dann eine neue, leere Partie mit
   derselben ID (jede unbekannte ID wird beim Verbinden angelegt).
-- Kein Reconnect im Sinne von Sitzungs-Identität: ein freier Platz wird beim
-  nächsten Verbinden neu vergeben (wer zuerst kommt, wird Weiß, wenn beide
-  Plätze frei sind). Die Seite versucht nach einem Verbindungsabbruch
-  automatisch neu zu verbinden.
+- Reconnect über das Ticket (Reload, kurzer Verbindungsabbruch); die Seite
+  verbindet automatisch neu. Ein Sitz bleibt dem Ticket zugeordnet, auch wenn
+  der Socket weg ist — die Uhr läuft weiter, notfalls verliert man auf Zeit.
+- Kein Rematch mit demselben Gegner: nach der Partie gibt es einen neuen
+  Challenge-Link oder die Queue. Kein Rating, keine Accounts.
 - Keine Rematch-Funktion, keine Zugliste, kein Chat, keine Haltezeit-Grenze
   (die ist im Einzelspieler optional, im Netz nicht eingebaut).
 - Das Brett ist für beide immer aus Weiß-Sicht (keine gespiegelte Ansicht).
@@ -361,12 +388,14 @@ offenlegen.
   gebaut von `.github/workflows/pages.yml` bei jedem Push auf `main`. Der Build
   läuft mit `BASE_URL=/fling-chess/`; die API-Basis kommt aus den Repo-Variablen
   `VITE_API_BASE` und `VITE_WS_BASE`.
-- **Game-Server:** <https://fling-chess.rcbnet.work> (WebSocket unter `/ws/:id`,
-  REST unter `/api/…`). Das Image
-  `ghcr.io/relacibo/fling-chess-server:latest` wird von
-  `.github/workflows/server.yml` gebaut und auf `ovilava` als Compose-Service
-  `fling-chess` hinter Traefik gestartet. `ALLOWED_ORIGINS` steht dort auf
-  `https://relacibo.github.io`, damit die Pages-Seite `POST /api/games` darf.
+- **Spielserver + Matchmaker:** <https://fling-chess.rcbnet.work> — ein Image,
+  zwei Compose-Services auf `ovilava` hinter Traefik:
+  `fling-chess` (WebSocket unter `/ws/:id`) und `fling-chess-mm`
+  (`/api/rooms`, `/api/health`, `/queue`). Beide bekommen
+  `TICKET_SECRET`/`INTERNAL_SECRET` aus `/home/reinhard/docker/fling-chess.env`;
+  `ALLOWED_ORIGINS` steht auf `https://relacibo.github.io`.
+  Das Image `ghcr.io/relacibo/fling-chess-server:latest` baut
+  `.github/workflows/server.yml` und deployt beide Services per SSH.
 - **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
   `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`), und der
   Release-Server liefert `dist/` selbst aus.

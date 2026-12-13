@@ -68,7 +68,8 @@ export interface ConnectionHandlers {
  */
 const API_BASE = (import.meta.env.VITE_API_BASE ?? '').replace(/\/+$/, '');
 
-function wsBase(): string {
+/** Game server websocket base, e.g. `wss://fling-chess.rcbnet.work`. */
+export function wsBase(): string {
   const configured = import.meta.env.VITE_WS_BASE;
   if (configured) return configured.replace(/\/+$/, '');
   if (API_BASE) return API_BASE.replace(/^http/, 'ws');
@@ -76,17 +77,83 @@ function wsBase(): string {
   return `${protocol}//${location.host}`;
 }
 
-/** Creates a game and returns its id. */
-export async function createGame(): Promise<string> {
-  const response = await fetch(`${API_BASE}/api/games`, { method: 'POST' });
-  if (!response.ok) throw new Error(`Spiel konnte nicht erstellt werden (${response.status})`);
-  const data = (await response.json()) as { id?: string };
-  if (!data.id) throw new Error('Der Server hat keine Spiel-ID geliefert');
-  return data.id;
+/** The matchmaker lives with the API, which may be a different host in dev. */
+function queueBase(): string {
+  if (API_BASE) return API_BASE.replace(/^http/, 'ws');
+  const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${protocol}//${location.host}`;
 }
 
-function socketUrl(gameId: string): string {
-  return `${wsBase()}/ws/${encodeURIComponent(gameId)}`;
+/** A challenge room: the creator is white, the link carries the black seat. */
+export interface Room {
+  game: string;
+  seat: 'w';
+  ws: string;
+  link: string;
+}
+
+/** Asks the matchmaker for a room and a signed seat. */
+export async function createRoom(): Promise<Room> {
+  const response = await fetch(`${API_BASE}/api/rooms`, { method: 'POST' });
+  if (!response.ok) {
+    const detail = (await response.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(detail?.error ?? `Spiel konnte nicht erstellt werden (${response.status})`);
+  }
+  const room = (await response.json()) as Partial<Room>;
+  if (!room.game || !room.ws || !room.link) {
+    throw new Error('Der Server hat keine vollständige Partie geliefert');
+  }
+  return room as Room;
+}
+
+export interface QueueMatch {
+  game: string;
+  seat: 'w' | 'b';
+  ws: string;
+}
+
+export interface QueueHandle {
+  close(): void;
+}
+
+/**
+ * Waits in the random queue. The matchmaker answers `{type:"matched"}` with a
+ * game id, a seat and the signed websocket URL for it.
+ */
+export function joinQueue(
+  onMatched: (match: QueueMatch) => void,
+  onError: (message: string) => void,
+  onClose: () => void,
+): QueueHandle {
+  const socket = new WebSocket(`${queueBase()}/queue`);
+  let closed = false;
+
+  socket.addEventListener('message', (event) => {
+    let message: { type?: string; message?: string } & Partial<QueueMatch>;
+    try {
+      message = JSON.parse(String(event.data)) as typeof message;
+    } catch {
+      return;
+    }
+    if (message.type === 'matched' && message.game && message.ws && message.seat) {
+      onMatched(message as QueueMatch);
+    } else if (message.type === 'error') {
+      onError(message.message ?? 'Die Suche ist fehlgeschlagen');
+    }
+  });
+  socket.addEventListener('error', () => {
+    if (!closed) onError('Suche nicht erreichbar');
+  });
+  socket.addEventListener('close', () => {
+    if (!closed) onClose();
+  });
+
+  return {
+    close() {
+      closed = true;
+      socket.close();
+    },
+  };
 }
 
 export class Connection {
@@ -95,13 +162,13 @@ export class Connection {
   private retry = 0;
 
   constructor(
-    private readonly gameId: string,
+    private readonly url: string,
     private readonly handlers: ConnectionHandlers,
   ) {}
 
   connect(): void {
     this.closed = false;
-    const socket = new WebSocket(socketUrl(this.gameId));
+    const socket = new WebSocket(this.url);
     this.socket = socket;
 
     socket.addEventListener('open', () => {

@@ -89,7 +89,11 @@ pub struct Inner {
   turn_started: Option<Instant>,
   last: Option<Last>,
   promotion: Option<Pending>,
+  /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
+  /// A seat counts as taken once somebody connected with its ticket, even if
+  /// that socket is gone again: the ticket still owns the seat.
+  joined: [bool; 2],
 }
 
 pub struct Game {
@@ -128,6 +132,7 @@ impl Game {
         last: None,
         promotion: None,
         seats: [None, None],
+        joined: [false, false],
       }),
     }
   }
@@ -163,23 +168,24 @@ impl Game {
     .to_string()
   }
 
-  /// First socket = white, second = black, every further one is a spectator.
-  /// A freed seat is handed out again, so reloading the page reconnects.
-  pub fn join(&self, connection: u64) -> Seat {
+  /// Claims a seat from a verified ticket. A reconnect with the same ticket
+  /// replaces the old socket; without a seat claim the socket is a spectator.
+  ///
+  /// The game starts as soon as both seats have connected at least once.
+  pub fn join(&self, connection: u64, claimed: Option<Seat>) -> Seat {
     let seat = {
       let mut inner = self.lock();
-      let seat = if inner.seats[0].is_none() {
-        Some(0)
-      } else if inner.seats[1].is_none() {
-        Some(1)
-      } else {
-        None
+      let index = match claimed {
+        Some(Seat::W) => Some(0),
+        Some(Seat::B) => Some(1),
+        _ => None,
       };
-      match seat {
+      match index {
         None => Seat::Spec,
         Some(index) => {
           inner.seats[index] = Some(connection);
-          if inner.status == Status::Waiting && inner.seats[0].is_some() && inner.seats[1].is_some() {
+          inner.joined[index] = true;
+          if inner.status == Status::Waiting && inner.joined[0] && inner.joined[1] {
             inner.status = Status::Playing;
             inner.turn_started = Some(Instant::now());
           }
@@ -195,49 +201,53 @@ impl Game {
     seat
   }
 
+  /// The socket is gone. The seat stays owned by its ticket, the clock keeps
+  /// running — reconnect with the ticket or lose on time.
   pub fn leave(&self, connection: u64) {
     {
       let mut inner = self.lock();
       inner.settle_clock();
-      let mut freed = false;
       for seat in inner.seats.iter_mut() {
         if *seat == Some(connection) {
           *seat = None;
-          freed = true;
         }
-      }
-      if freed && inner.status == Status::Playing {
-        inner.status = Status::Waiting;
       }
     }
     self.broadcast();
   }
 
   /// Throws a piece: the landing square is recomputed from the impulse.
-  pub fn throw(&self, seat: Seat, from: usize, vx: f64, vy: f64) -> Result<(), String> {
+  pub fn throw(
+    &self,
+    connection: u64,
+    seat: Seat,
+    from: usize,
+    vx: f64,
+    vy: f64,
+  ) -> Result<(), String> {
     let result = {
       let mut inner = self.lock();
-      throw_into(&mut inner, seat, from, vx, vy)
+      throw_into(&mut inner, connection, seat, from, vx, vy)
     };
     self.broadcast();
     result
   }
 
   /// Picks the promotion piece after a pawn reached the last rank.
-  pub fn promote(&self, seat: Seat, kind: PieceKind) -> Result<(), String> {
+  pub fn promote(&self, connection: u64, seat: Seat, kind: PieceKind) -> Result<(), String> {
     let result = {
       let mut inner = self.lock();
-      promote_into(&mut inner, seat, kind)
+      promote_into(&mut inner, connection, seat, kind)
     };
     self.broadcast();
     result
   }
 
   /// Precise drop onto a field: validated against the legal moves.
-  pub fn drop(&self, seat: Seat, from: usize, to: usize) -> Result<(), String> {
+  pub fn drop(&self, connection: u64, seat: Seat, from: usize, to: usize) -> Result<(), String> {
     let result = {
       let mut inner = self.lock();
-      drop_into(&mut inner, seat, from, to)
+      drop_into(&mut inner, connection, seat, from, to)
     };
     self.broadcast();
     result
@@ -279,10 +289,14 @@ impl Inner {
     }
   }
 
-  fn check_turn(&self, seat: Seat) -> Result<(), String> {
+  fn check_turn(&self, connection: u64, seat: Seat) -> Result<(), String> {
     let Some(color) = seat.color() else {
       return Err("Zuschauer können nicht ziehen".to_string());
     };
+    let index = if color == Color::White { 0 } else { 1 };
+    if self.seats[index] != Some(connection) {
+      return Err("Dieser Sitz ist woanders verbunden".to_string());
+    }
     if self.status == Status::Waiting {
       return Err("Warte auf Gegner".to_string());
     }
@@ -342,6 +356,7 @@ impl Inner {
 
 fn throw_into(
   inner: &mut Inner,
+  connection: u64,
   seat: Seat,
   from: usize,
   vx: f64,
@@ -350,7 +365,7 @@ fn throw_into(
   if !vx.is_finite() || !vy.is_finite() {
     return Err("Ungültiger Wurf".to_string());
   }
-  inner.check_turn(seat)?;
+  inner.check_turn(connection, seat)?;
   let piece = inner
     .chess
     .squares
@@ -408,7 +423,12 @@ fn throw_into(
   Ok(())
 }
 
-fn promote_into(inner: &mut Inner, seat: Seat, kind: PieceKind) -> Result<(), String> {
+fn promote_into(
+  inner: &mut Inner,
+  connection: u64,
+  seat: Seat,
+  kind: PieceKind,
+) -> Result<(), String> {
   let Some(pending) = inner.promotion.clone() else {
     return Err("Keine Beförderung ausstehend".to_string());
   };
@@ -417,6 +437,10 @@ fn promote_into(inner: &mut Inner, seat: Seat, kind: PieceKind) -> Result<(), St
   };
   if pending.color != color.as_char().to_string() {
     return Err("Das ist nicht deine Beförderung".to_string());
+  }
+  let index = if color == Color::White { 0 } else { 1 };
+  if inner.seats[index] != Some(connection) {
+    return Err("Dieser Sitz ist woanders verbunden".to_string());
   }
   inner.settle_clock();
   if inner.status != Status::Playing {
@@ -429,8 +453,14 @@ fn promote_into(inner: &mut Inner, seat: Seat, kind: PieceKind) -> Result<(), St
   Ok(())
 }
 
-fn drop_into(inner: &mut Inner, seat: Seat, from: usize, to: usize) -> Result<(), String> {
-  inner.check_turn(seat)?;
+fn drop_into(
+  inner: &mut Inner,
+  connection: u64,
+  seat: Seat,
+  from: usize,
+  to: usize,
+) -> Result<(), String> {
+  inner.check_turn(connection, seat)?;
   let piece = inner
     .chess
     .squares
@@ -482,9 +512,9 @@ mod tests {
 
   fn game_with_two_players() -> Game {
     let game = Game::new("test".to_string());
-    assert_eq!(game.join(1), Seat::W);
-    assert_eq!(game.join(2), Seat::B);
-    assert_eq!(game.join(3), Seat::Spec);
+    assert_eq!(game.join(1, Some(Seat::W)), Seat::W);
+    assert_eq!(game.join(2, Some(Seat::B)), Seat::B);
+    assert_eq!(game.join(3, None), Seat::Spec);
     game
   }
 
@@ -501,7 +531,7 @@ mod tests {
   fn e2_is_thrown_to_e4_and_then_it_is_blacks_turn() {
     let game = game_with_two_players();
     // e2 = 52, e4 = 36, a two field throw needs ~9.88 squares/s at friction 0.1
-    game.throw(Seat::W, 52, 0.0, -9.88).expect("throw accepted");
+    game.throw(1, Seat::W, 52, 0.0, -9.88).expect("throw accepted");
     let state = game.state();
     assert_eq!(state.turn, "b");
     assert!(state.last.as_ref().unwrap().thrown);
@@ -512,8 +542,8 @@ mod tests {
   #[test]
   fn same_seat_may_not_throw_twice() {
     let game = game_with_two_players();
-    game.throw(Seat::W, 52, 0.0, -9.88).expect("first throw");
-    let error = game.throw(Seat::W, 51, 0.0, -9.88).unwrap_err();
+    game.throw(1, Seat::W, 52, 0.0, -9.88).expect("first throw");
+    let error = game.throw(1, Seat::W, 51, 0.0, -9.88).unwrap_err();
     assert_eq!(error, "Du bist nicht am Zug");
   }
 
@@ -521,7 +551,7 @@ mod tests {
   fn spectator_cannot_move() {
     let game = game_with_two_players();
     assert_eq!(
-      game.drop(Seat::Spec, 52, 36).unwrap_err(),
+      game.drop(3, Seat::Spec, 52, 36).unwrap_err(),
       "Zuschauer können nicht ziehen"
     );
   }
@@ -529,8 +559,8 @@ mod tests {
   #[test]
   fn drop_accepts_a_legal_move_only() {
     let game = game_with_two_players();
-    assert!(game.drop(Seat::W, 52, 28).is_err());
-    game.drop(Seat::W, 52, 36).expect("e2e4");
+    assert!(game.drop(1, Seat::W, 52, 28).is_err());
+    game.drop(1, Seat::W, 52, 36).expect("e2e4");
     assert_eq!(game.state().turn, "b");
   }
 
@@ -538,7 +568,7 @@ mod tests {
   fn a_missed_throw_keeps_the_position_and_passes_the_turn() {
     let game = game_with_two_players();
     // a1 straight up hits nothing: the pawn slides past a2/a3 and misses
-    game.throw(Seat::W, 56, 0.0, -16.0).expect("throw accepted");
+    game.throw(1, Seat::W, 56, 0.0, -16.0).expect("throw accepted");
     let state = game.state();
     assert_eq!(state.turn, "b");
     assert_eq!(state.last.as_ref().unwrap().to, None);
@@ -546,11 +576,34 @@ mod tests {
   }
 
   #[test]
-  fn a_freed_seat_is_handed_out_again() {
+  fn a_disconnect_keeps_the_seat_for_its_ticket() {
     let game = game_with_two_players();
     game.leave(2);
+    assert_eq!(game.state().status, Status::Playing);
+    // a socket without a ticket is only a spectator
+    assert_eq!(game.join(4, None), Seat::Spec);
+    // the ticket claims the same seat again, the game just continues
+    assert_eq!(game.join(5, Some(Seat::B)), Seat::B);
+    assert_eq!(game.state().status, Status::Playing);
+  }
+
+  #[test]
+  fn a_replaced_socket_cannot_move_anymore() {
+    let game = game_with_two_players();
+    assert_eq!(game.join(9, Some(Seat::W)), Seat::W);
+    let error = game.drop(1, Seat::W, 52, 36).unwrap_err();
+    assert_eq!(error, "Dieser Sitz ist woanders verbunden");
+    game.drop(9, Seat::W, 52, 36).expect("the new socket moves");
+  }
+
+  #[test]
+  fn a_socket_without_a_ticket_cannot_start_the_game() {
+    let game = Game::new("test".to_string());
+    assert_eq!(game.join(1, None), Seat::Spec);
     assert_eq!(game.state().status, Status::Waiting);
-    assert_eq!(game.join(4), Seat::B);
+    assert_eq!(game.join(2, Some(Seat::W)), Seat::W);
+    assert_eq!(game.state().status, Status::Waiting);
+    assert_eq!(game.join(3, Some(Seat::B)), Seat::B);
     assert_eq!(game.state().status, Status::Playing);
   }
 
@@ -562,7 +615,7 @@ mod tests {
       inner.chess = Chess::from_fen("7k/P7/8/8/8/8/8/7K w - - 0 1").unwrap();
     }
     // a7 = 8, a8 = 0: one field at friction 0.1 needs ~6.98 squares/s
-    game.throw(Seat::W, 8, 0.0, -6.98).expect("throw accepted");
+    game.throw(1, Seat::W, 8, 0.0, -6.98).expect("throw accepted");
     let state = game.state();
     assert_eq!(state.turn, "w", "the move is not finished yet");
     assert_eq!(state.last.as_ref().unwrap().to, Some(0));
@@ -570,7 +623,7 @@ mod tests {
     assert_eq!((pending.from, pending.to, pending.color.as_str()), (8, 0, "w"));
     assert!(state.fen.starts_with("7k/P7/8"), "pawn moved too early? {}", state.fen);
 
-    game.promote(Seat::W, PieceKind::Knight).expect("knight");
+    game.promote(1, Seat::W, PieceKind::Knight).expect("knight");
     let state = game.state();
     assert_eq!(state.turn, "b");
     assert!(state.promotion.is_none());
@@ -584,11 +637,11 @@ mod tests {
       let mut inner = game.lock();
       inner.chess = Chess::from_fen("7k/P7/8/8/8/8/8/7K w - - 0 1").unwrap();
     }
-    game.drop(Seat::W, 8, 0).expect("promotion drop");
+    game.drop(1, Seat::W, 8, 0).expect("promotion drop");
     assert!(game.state().promotion.is_some());
-    assert!(game.throw(Seat::W, 8, 0.0, -6.98).is_err(), "no second move");
-    game.promote(Seat::B, PieceKind::Queen).expect_err("not black's promotion");
-    game.promote(Seat::W, PieceKind::Rook).expect("rook");
+    assert!(game.throw(1, Seat::W, 8, 0.0, -6.98).is_err(), "no second move");
+    game.promote(2, Seat::B, PieceKind::Queen).expect_err("not black's promotion");
+    game.promote(1, Seat::W, PieceKind::Rook).expect("rook");
     assert!(game.state().fen.starts_with("R6k"), "{}", game.state().fen);
   }
 
@@ -599,7 +652,7 @@ mod tests {
       let mut inner = game.lock();
       inner.chess = Chess::from_fen("7k/8/8/8/8/8/8/Q6K w - - 0 1").unwrap();
     }
-    game.drop(Seat::W, 56, 7).expect("Qa1xh8");
+    game.drop(1, Seat::W, 56, 7).expect("Qa1xh8");
     let state = game.state();
     assert_eq!(state.status, Status::Over);
     assert_eq!(state.result.as_deref(), Some("1-0"));

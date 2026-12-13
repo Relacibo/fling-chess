@@ -4,7 +4,10 @@ import { config } from '../config';
 import { Board, type BoardLast, type RenderOverrides } from './board';
 import {
   Connection,
-  createGame,
+  createRoom,
+  joinQueue,
+  wsBase,
+  type QueueHandle,
   type ServerSeat,
   type ServerState,
 } from './net';
@@ -12,7 +15,8 @@ import {
 const COLOR_NAME: Record<Color, string> = { w: 'Weiß', b: 'Schwarz' };
 
 const params = new URLSearchParams(window.location.search);
-let gameId = params.get('g');
+/** Challenge link of the room this tab created (empty when we joined a link). */
+let roomLink = '';
 
 const gameEl = document.getElementById('game') as HTMLDivElement;
 const lobbyEl = document.getElementById('lobby') as HTMLElement;
@@ -23,16 +27,29 @@ const statusWrap = document.querySelector<HTMLDivElement>('.status')!;
 const seatEl = document.getElementById('seatText') as HTMLSpanElement;
 const errorEl = document.getElementById('errorText') as HTMLSpanElement;
 const shareEl = document.getElementById('share') as HTMLButtonElement;
+const lobbyButton = document.getElementById('lobbyButton') as HTMLButtonElement;
 const clockEls = {
   w: document.getElementById('clockW') as HTMLDivElement,
   b: document.getElementById('clockB') as HTMLDivElement,
 };
 const newGameEl = document.getElementById('newGame') as HTMLButtonElement;
+const quickGameEl = document.getElementById('quickGame') as HTMLButtonElement;
+const queueRow = document.getElementById('queueRow') as HTMLDivElement;
+const queueStatus = document.getElementById('queueStatus') as HTMLElement;
+const cancelQueueEl = document.getElementById('cancelQueue') as HTMLButtonElement;
+const afterGameEl = document.getElementById('afterGame') as HTMLDivElement;
+const againEl = document.getElementById('again') as HTMLButtonElement;
+const againQuickEl = document.getElementById('againQuick') as HTMLButtonElement;
 const linkRow = document.getElementById('linkRow') as HTMLDivElement;
 const linkEl = document.getElementById('link') as HTMLInputElement;
 const copyEl = document.getElementById('copy') as HTMLButtonElement;
 const openEl = document.getElementById('open') as HTMLButtonElement;
 const lobbyHint = document.getElementById('lobbyHint') as HTMLParagraphElement;
+
+const LOBBY_HINT = 'Beide Spieler haben 1:00 Minute.';
+/** The seat ticket lives in sessionStorage, never in the address bar. */
+const TICKET_PREFIX = 'fling:ws:';
+const ticketKey = (id: string): string => `${TICKET_PREFIX}${id}`;
 
 let seat: ServerSeat = 'spec';
 let state: ServerState | null = null;
@@ -44,38 +61,126 @@ let ownThrow = false;
 let pending: ServerState | null = null;
 let clockTimer = 0;
 let errorTimer = 0;
+let queue: QueueHandle | null = null;
 
 /* ------------------------------------------------------------------ *
  * lobby
  * ------------------------------------------------------------------ */
 
-function gameLink(id: string): string {
-  return `${location.origin}${location.pathname}?g=${id}`;
+function setLobbyBusy(busy: boolean): void {
+  newGameEl.disabled = busy;
+  quickGameEl.disabled = busy;
 }
 
-async function startNewGame(): Promise<void> {
-  newGameEl.disabled = true;
+function stopQueue(): void {
+  queue?.close();
+  queue = null;
+  queueRow.hidden = true;
+  cancelQueueEl.disabled = false;
+}
+
+function startChallenge(): void {
+  setLobbyBusy(true);
+  stopQueue();
+  linkRow.hidden = true;
   lobbyHint.textContent = 'Spiel wird erstellt …';
-  try {
-    const id = await createGame();
-    const link = gameLink(id);
-    linkEl.value = link;
-    linkRow.hidden = false;
-    // join the game right away: the creator takes the first seat (white) and
-    // shares the link from the board header
-    window.history.replaceState(null, '', link);
-    gameId = id;
-    boot();
-  } catch (error) {
-    lobbyHint.textContent = error instanceof Error ? error.message : 'Unbekannter Fehler';
-  } finally {
-    newGameEl.disabled = false;
-  }
+  void createRoom()
+    .then((room) => {
+      roomLink = room.link;
+      linkEl.value = room.link;
+      linkRow.hidden = false;
+      lobbyHint.textContent = 'Link teilen – du spielst Weiß.';
+      openGame(room.game, room.ws);
+    })
+    .catch((error: unknown) => {
+      lobbyHint.textContent = error instanceof Error ? error.message : 'Unbekannter Fehler';
+    })
+    .finally(() => setLobbyBusy(false));
 }
 
-newGameEl.addEventListener('click', () => {
-  void startNewGame();
+function startQueue(): void {
+  setLobbyBusy(false);
+  linkRow.hidden = true;
+  lobbyHint.textContent = 'Zufälliger Gegner – beide Seiten bekommen 1:00 Minute.';
+  queueRow.hidden = false;
+  queueStatus.textContent = 'Suche Gegner …';
+  cancelQueueEl.disabled = false;
+  const handle = joinQueue(
+    (match) => {
+      if (queue !== handle) return;
+      stopQueue();
+      openGame(match.game, match.ws);
+    },
+    (message) => {
+      if (queue !== handle) return;
+      stopQueue();
+      lobbyHint.textContent = message;
+    },
+    () => {
+      if (queue !== handle) return;
+      queue = null;
+      queueRow.hidden = true;
+      lobbyHint.textContent = 'Suche beendet – nochmal versuchen?';
+    },
+  );
+  queue = handle;
+}
+
+function openGame(game: string, url: string): void {
+  sessionStorage.setItem(ticketKey(game), url);
+  window.history.replaceState(null, '', `${location.pathname}?g=${game}`);
+  lobbyEl.hidden = true;
+  gameEl.hidden = false;
+  afterGameEl.hidden = true;
+  linkRow.hidden = true;
+  queueRow.hidden = true;
+  shareEl.hidden = !roomLink;
+  document.title = `Arrow Chess – ${game}`;
+
+  connection?.close();
+  connection = new Connection(url, {
+    onWelcome,
+    onState,
+    onError: (message) => {
+      showError(message);
+      ownThrow = false;
+    },
+    onClose: () => {
+      ownThrow = false;
+      showError('Verbindung getrennt – versuche erneut …');
+    },
+    onOpen: () => {
+      errorEl.textContent = '';
+    },
+  });
+  connection.connect();
+}
+
+function backToLobby(): void {
+  connection?.close();
+  connection = null;
+  stopQueue();
+  state = null;
+  seat = 'spec';
+  roomLink = '';
+  gameEl.hidden = true;
+  afterGameEl.hidden = true;
+  lobbyEl.hidden = false;
+  linkRow.hidden = true;
+  lobbyHint.textContent = LOBBY_HINT;
+  window.history.replaceState(null, '', location.pathname);
+  document.title = 'Arrow Chess – zu zweit';
+}
+
+newGameEl.addEventListener('click', startChallenge);
+againEl.addEventListener('click', startChallenge);
+quickGameEl.addEventListener('click', startQueue);
+againQuickEl.addEventListener('click', startQueue);
+cancelQueueEl.addEventListener('click', () => {
+  stopQueue();
+  lobbyHint.textContent = 'Suche abgebrochen.';
 });
+lobbyButton.addEventListener('click', backToLobby);
 
 copyEl.addEventListener('click', () => {
   void copyLink(linkEl.value);
@@ -86,7 +191,7 @@ openEl.addEventListener('click', () => {
 });
 
 shareEl.addEventListener('click', () => {
-  if (gameId) void copyLink(gameLink(gameId));
+  if (roomLink) void copyLink(roomLink);
 });
 
 async function copyLink(text: string): Promise<void> {
@@ -224,6 +329,7 @@ function paintHud(): void {
   } else {
     statusEl.textContent = `${COLOR_NAME[state.turn]} am Zug`;
   }
+  afterGameEl.hidden = state.status !== 'over';
   paintPromotion();
 
   if (seat !== 'spec') {
@@ -350,32 +456,16 @@ function showError(message: string): void {
  * boot
  * ------------------------------------------------------------------ */
 
-function boot(): void {
-  if (!gameId) {
-    lobbyEl.hidden = false;
-    gameEl.hidden = true;
-    return;
-  }
-  gameEl.hidden = false;
-  lobbyEl.hidden = true;
-  document.title = `Arrow Chess – ${gameId}`;
-
-  connection = new Connection(gameId, {
-    onWelcome,
-    onState,
-    onError: (message) => {
-      showError(message);
-      ownThrow = false;
-    },
-    onClose: () => {
-      ownThrow = false;
-      showError('Verbindung getrennt – versuche erneut …');
-    },
-    onOpen: () => {
-      errorEl.textContent = '';
-    },
-  });
-  connection.connect();
+const initialGame = params.get('g');
+if (initialGame) {
+  const ticket = params.get('t');
+  const stored = sessionStorage.getItem(ticketKey(initialGame));
+  const url = ticket
+    ? `${wsBase()}/ws/${encodeURIComponent(initialGame)}?ticket=${ticket}`
+    : (stored ?? `${wsBase()}/ws/${encodeURIComponent(initialGame)}`);
+  if (ticket) sessionStorage.setItem(ticketKey(initialGame), url);
+  openGame(initialGame, url);
+} else {
+  lobbyEl.hidden = false;
+  gameEl.hidden = true;
 }
-
-boot();

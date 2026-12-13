@@ -23,20 +23,38 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::header::HeaderValue;
-use axum::http::{Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use axum::routing::{get, post};
 use axum::Router;
 use futures_util::{SinkExt, StreamExt};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 use tower_http::services::ServeDir;
 
 use chess::PieceKind;
+use fling_protocol::{Seat as TicketSeat, verify};
 use game::{Game, Seat};
+
+#[derive(Deserialize)]
+struct WsQuery {
+  ticket: Option<String>,
+}
+
+/// Shared with the matchmaker. Dev default keeps `cargo run` simple.
+fn ticket_secret() -> Vec<u8> {
+  match std::env::var("TICKET_SECRET") {
+    Ok(value) if !value.is_empty() => value.into_bytes(),
+    _ => {
+      tracing::warn!("TICKET_SECRET is unset — using the development secret");
+      b"dev-secret".to_vec()
+    }
+  }
+}
 
 #[derive(Clone, Default)]
 struct App {
@@ -64,7 +82,19 @@ fn new_game_id() -> String {
   id
 }
 
-async fn create_game(State(app): State<App>) -> Json<Value> {
+async fn create_game(State(app): State<App>, headers: HeaderMap) -> Response {
+  // Creating games is the matchmaker's job; the public proxy does not even
+  // route here, but the header keeps a leaked container port harmless.
+  if let Ok(secret) = std::env::var("INTERNAL_SECRET") {
+    if !secret.is_empty() {
+      let given = headers
+        .get("x-internal-secret")
+        .and_then(|value| value.to_str().ok());
+      if given != Some(secret.as_str()) {
+        return (StatusCode::FORBIDDEN, Json(json!({ "error": "nur intern" }))).into_response();
+      }
+    }
+  }
   let id = loop {
     let candidate = new_game_id();
     let mut games = app.games.lock().unwrap();
@@ -73,7 +103,7 @@ async fn create_game(State(app): State<App>) -> Json<Value> {
       break candidate;
     }
   };
-  Json(json!({ "id": id }))
+  Json(json!({ "id": id })).into_response()
 }
 
 async fn health(State(app): State<App>) -> Json<Value> {
@@ -96,8 +126,20 @@ async fn get_game(State(app): State<App>, UrlPath(id): UrlPath<String>) -> Respo
 async fn ws_handler(
   State(app): State<App>,
   UrlPath(id): UrlPath<String>,
+  Query(query): Query<WsQuery>,
   ws: WebSocketUpgrade,
 ) -> Response {
+  // A valid ticket claims its seat; anything else (and every extra socket) is a
+  // spectator. Reloading with the same ticket reconnects the same seat.
+  let claimed = query
+    .ticket
+    .as_deref()
+    .and_then(|value| verify(&ticket_secret(), value))
+    .filter(|ticket| ticket.g == id)
+    .map(|ticket| match ticket.s {
+      TicketSeat::W => Seat::W,
+      TicketSeat::B => Seat::B,
+    });
   let game = {
     let mut games = app.games.lock().unwrap();
     games
@@ -105,12 +147,12 @@ async fn ws_handler(
       .or_insert_with(|| Arc::new(Game::new(id.clone())))
       .clone()
   };
-  ws.on_upgrade(move |socket| handle_socket(socket, game))
+  ws.on_upgrade(move |socket| handle_socket(socket, game, claimed))
 }
 
-async fn handle_socket(socket: WebSocket, game: Arc<Game>) {
+async fn handle_socket(socket: WebSocket, game: Arc<Game>, claimed: Option<Seat>) {
   let connection = CONNECTION_SEQ.fetch_add(1, Ordering::Relaxed);
-  let seat = game.join(connection);
+  let seat = game.join(connection, claimed);
 
   let (mut sender, mut incoming) = socket.split();
 
@@ -133,7 +175,7 @@ async fn handle_socket(socket: WebSocket, game: Arc<Game>) {
           Some(Ok(Message::Text(text))) => {
             match serde_json::from_str::<Value>(text.as_str()) {
               Ok(value) => {
-                if let Some(reply) = handle_client_message(&game, seat, &value) {
+                if let Some(reply) = handle_client_message(&game, connection, seat, &value) {
                   if sender.send(Message::Text(reply.into())).await.is_err() {
                     break;
                   }
@@ -176,7 +218,7 @@ async fn handle_socket(socket: WebSocket, game: Arc<Game>) {
 
 /// Returns an optional direct reply (errors, pong); state changes go through
 /// the broadcast channel so every client sees them.
-fn handle_client_message(game: &Game, seat: Seat, value: &Value) -> Option<String> {
+fn handle_client_message(game: &Game, connection: u64, seat: Seat, value: &Value) -> Option<String> {
   let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
   match kind {
     "ping" => Some(json!({ "type": "pong" }).to_string()),
@@ -190,7 +232,7 @@ fn handle_client_message(game: &Game, seat: Seat, value: &Value) -> Option<Strin
       if from > 63 {
         return Some(error_json("Startfeld außerhalb des Bretts"));
       }
-      game.throw(seat, from, vx, vy).err().map(|message| error_json(&message))
+      game.throw(connection, seat, from, vx, vy).err().map(|message| error_json(&message))
     }
     "promote" => {
       let kind = value
@@ -207,7 +249,7 @@ fn handle_client_message(game: &Game, seat: Seat, value: &Value) -> Option<Strin
       ) {
         return Some(error_json("Beförderung braucht piece (q, r, b, n)"));
       }
-      game.promote(seat, kind).err().map(|message| error_json(&message))
+      game.promote(connection, seat, kind).err().map(|message| error_json(&message))
     }
     "drop" => {
       let from = value.get("from").and_then(Value::as_u64).map(|v| v as usize);
@@ -218,7 +260,7 @@ fn handle_client_message(game: &Game, seat: Seat, value: &Value) -> Option<Strin
       if from > 63 || to > 63 {
         return Some(error_json("Feld außerhalb des Bretts"));
       }
-      game.drop(seat, from, to).err().map(|message| error_json(&message))
+      game.drop(connection, seat, from, to).err().map(|message| error_json(&message))
     }
     other => Some(error_json(&format!("Unbekannter Nachrichtentyp '{other}'"))),
   }

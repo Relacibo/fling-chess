@@ -16,7 +16,8 @@
             <span id="statusText">Verbinde …</span>
           </div>
           <div class="actions">
-            <button type="button" id="share">Link kopieren</button>
+            <button type="button" id="share" hidden>Link kopieren</button>
+            <button type="button" id="lobbyButton">Lobby</button>
           </div>
         </header>
 
@@ -37,16 +38,28 @@
           <span class="tray-item" id="seatText">Du schaust zu</span>
           <span class="tray-item is-error" id="errorText"></span>
         </div>
+
+        <div class="after-game" id="afterGame" hidden>
+          <button type="button" id="again">Neues Spiel</button>
+          <button type="button" id="againQuick">Zufälliger Gegner</button>
+        </div>
       </div>
 
       <section class="lobby" id="lobby" hidden>
-        <h1>Arrow Chess zu zweit</h1>
+        <h1>Fling Chess zu zweit</h1>
         <p class="lobby-text">
-          Du bekommst einen Link, den du an eine zweite Person schickst. Das erste
-          Fenster spielt Weiß, das zweite Schwarz – jede weitere Person schaut zu.
-          Figuren werden geschleudert, die Physik rechnet der Server.
+          Figuren werden geschleudert, die Physik rechnet der Server. Zwei Wege
+          ins Spiel: einen Link an eine Person schicken (du spielst Weiß) oder
+          einen zufälligen Gegner suchen.
         </p>
-        <button type="button" id="newGame">Neues Spiel</button>
+        <div class="lobby-modes">
+          <button type="button" id="newGame">Gegner einladen</button>
+          <button type="button" id="quickGame">Zufälliger Gegner</button>
+        </div>
+        <div class="queue-row" id="queueRow" hidden>
+          <span id="queueStatus">Suche Gegner …</span>
+          <button type="button" id="cancelQueue">Abbrechen</button>
+        </div>
         <div class="link-row" id="linkRow" hidden>
           <input id="link" readonly />
           <button type="button" id="copy">Kopieren</button>

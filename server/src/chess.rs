@@ -451,6 +451,7 @@ impl Chess {
   }
 
   /// Finds a legal move from `from` to `to`; promotions resolve to a queen.
+  #[allow(dead_code)]
   pub fn find_move(&self, from: usize, to: usize) -> Option<Move> {
     if from >= 64 || to >= 64 || from == to {
       return None;

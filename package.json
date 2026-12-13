@@ -14,7 +14,8 @@
     "flights:gen": "esbuild scripts/flights-gen.ts --bundle --platform=node --format=esm --outfile=/tmp/arrow-chess-flights-gen.mjs --log-level=warning && node /tmp/arrow-chess-flights-gen.mjs",
     "smoke": "node scripts/ws-smoke.mjs",
     "server": "cargo run --manifest-path server/Cargo.toml",
-    "server:release": "cargo run --release --manifest-path server/Cargo.toml"
+    "server:release": "cargo run --release --manifest-path server/Cargo.toml",
+    "smoke:mm": "node scripts/mm-smoke.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

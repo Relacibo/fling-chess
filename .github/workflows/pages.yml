@@ -29,6 +29,8 @@ jobs:
       - run: npm run typecheck
       - run: npm run perft
       - run: npm run flights
+      - run: npm run smoke
+      - run: npm run smoke:mm
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2

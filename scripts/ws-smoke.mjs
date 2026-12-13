@@ -10,11 +10,24 @@
  */
 
 import { spawn } from 'node:child_process';
+import { createHmac } from 'node:crypto';
 
 const PORT = Number(process.env.PORT ?? 8099);
 const BASE = process.env.ARROW_CHESS_URL ?? `http://127.0.0.1:${PORT}`;
 const WS_BASE = BASE.replace(/^http/, 'ws');
 const TIMEOUT = 8000;
+// The server signs seats; the script signs tickets with the same secret.
+const SECRET = process.env.TICKET_SECRET ?? 'smoke-secret';
+
+function ticket(game, seat) {
+  const payload = Buffer.from(
+    JSON.stringify({ g: game, s: seat, e: Math.floor(Date.now() / 1000) + 600 }),
+  ).toString('base64url');
+  const signature = createHmac('sha256', SECRET).update(payload).digest('base64url');
+  return `${payload}.${signature}`;
+}
+
+const connectSeat = (game, seat) => connect(`/ws/${game}?ticket=${ticket(game, seat)}`);
 
 let failures = 0;
 
@@ -114,7 +127,7 @@ async function main() {
     console.log(`No server on ${BASE}, starting cargo run …`);
     spawned = spawn('cargo', ['run', '--quiet'], {
       cwd: new URL('../server/', import.meta.url).pathname,
-      env: { ...process.env, PORT: String(PORT) },
+      env: { ...process.env, PORT: String(PORT), TICKET_SECRET: SECRET },
       stdio: ['ignore', 'ignore', 'inherit'],
     });
     if (!(await waitForServer(240_000))) {
@@ -130,14 +143,14 @@ async function main() {
   const { id } = await created.json();
   check(typeof id === 'string' && id.length > 0, `game created (${id})`);
 
-  const white = await connect(`/ws/${id}`);
+  const white = await connectSeat(id, 'w');
   const whiteWelcome = await white.next(byType('welcome'));
-  check(whiteWelcome.seat === 'w', 'first socket is white');
+  check(whiteWelcome.seat === 'w', 'the white ticket sits on white');
   check(whiteWelcome.state.status === 'waiting', 'game waits for the second player');
 
-  const black = await connect(`/ws/${id}`);
+  const black = await connectSeat(id, 'b');
   const blackWelcome = await black.next(byType('welcome'));
-  check(blackWelcome.seat === 'b', 'second socket is black');
+  check(blackWelcome.seat === 'b', 'the black ticket sits on black');
 
   const started = await white.next(stateWith((state) => state.status === 'playing'));
   check(started.clock.w === 60_000 && started.clock.b === 60_000, 'both clocks start at 60 s');
@@ -165,7 +178,7 @@ async function main() {
   // spectators may watch but not play
   const spectator = await connect(`/ws/${id}`);
   const spectatorWelcome = await spectator.next(byType('welcome'));
-  check(spectatorWelcome.seat === 'spec', 'third socket is a spectator');
+  check(spectatorWelcome.seat === 'spec', 'a socket without a ticket is a spectator');
   spectator.send({ type: 'drop', from: 12, to: 28 });
   const spectatorError = await spectator.next(byType('error'));
   check(
@@ -189,6 +202,21 @@ async function main() {
     String(missed.fen).startsWith('rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR b'),
     `a miss leaves the position alone: ${missed.fen}`,
   );
+
+  // the ticket is a seat pass: a reconnect replaces the old socket
+  const blackAgain = await connectSeat(id, 'b');
+  const againWelcome = await blackAgain.next(byType('welcome'));
+  check(againWelcome.seat === 'b', 'reconnecting with the same ticket keeps the seat');
+  blackAgain.send({ type: 'drop', from: 6, to: 21 });
+  const moved = await blackAgain.next(stateWith((state) => state.last !== null && state.last.from === 6));
+  check(moved.last.to === 21, 'the new socket plays the seat');
+  black.send({ type: 'drop', from: 5, to: 21 });
+  const displaced = await black.next(byType('error'));
+  check(
+    displaced.message === 'Dieser Sitz ist woanders verbunden',
+    `the replaced socket is rejected: ${displaced.message}`,
+  );
+  blackAgain.close();
 
   for (const client of [white, black, spectator]) client.close();
 

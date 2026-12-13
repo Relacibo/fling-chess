@@ -563,6 +563,39 @@ button:active {
   display: none;
 }
 
+.lobby-modes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+
+.queue-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.8rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: 0.55rem;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 0.82rem;
+}
+
+.queue-row[hidden] {
+  display: none;
+}
+
+.after-game {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.6rem;
+}
+
+.after-game[hidden] {
+  display: none;
+}
+
 .link-row input {
   flex: 1;
   min-width: 0;
