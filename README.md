@@ -39,10 +39,10 @@ wird mit dem Tempo geworfen, das sie beim Loslassen hat (siehe
 - Während des Wischens zeigt eine gestrichelte Linie vom Startfeld den Flugweg
   und einen Ring dort, wo die Figur liegen bleiben würde. Langsam wischen zeigt
   stattdessen das normale Zielfeld-Highlight (präziser Drop).
-- Wie schnell der Wurf ist, entscheidet das **Wurfmodell**: standardmäßig zieht
-  der Cursor die Figur wie einen Ball an einem gedämpften Gummiband hinter sich
-  her (`ball`), umschaltbar auf die alte Schätzung aus der Mausgeschwindigkeit
-  der letzten ~110 ms (`legacy`). Die Wurfweite folgt aus Tempo und Reibung.
+- Wie schnell der Wurf ist, entscheidet das **Wurfmodell**: standardmäßig die
+  Mausgeschwindigkeit der letzten ~110 ms (`legacy`), versuchsweise umschaltbar
+  auf einen Ball, den der Cursor an einem gedämpften Gummiband hinter sich
+  herzieht (`ball`). Die Wurfweite folgt aus Tempo und Reibung.
   Slider **Reibung**: links = Glatteis (fliegt weit), rechts = Beton (bleibt
   kurz).
 - Wo die Figur **zur Ruhe kommt**, wird entschieden: liegt sie innerhalb von
@@ -88,7 +88,7 @@ Weitere unverändert: `clampImpulse` deckelt den Impuls (Spiel: 16 Felder/s), ab
 präziser Drop auf das Feld unter dem Cursor. Der Flug selbst rechnet weiter
 `src/fling.ts` bzw. der Server — am Protokoll ändert sich nichts.
 
-**`ball` (Standard):** Die gehaltene Figur ist ein Ball, den der Cursor über ein
+**`ball` (Experiment):** Die gehaltene Figur ist ein Ball, den der Cursor über ein
 gedämpftes Gummiband zieht. Das Ziel ist die Cursorposition minus Greif-Offset
 (beim Anfassen sitzt der Ball dort, wo die Figur ist, nichts springt), und der
 Ball folgt verzögert:
@@ -136,15 +136,16 @@ v  += a·dt;  p += v·dt                             semi-implizites Euler, dt �
   Sandbox-Anzeige des Wischwegs zeigt deshalb im Ball-Modell mindestens 2
   Felder.
 
-**`legacy`:** der bisherige Stand — eine gerade Linie durch die Mausproben der
-letzten 110 ms vor dem Loslassen (ruht der Zeiger länger als 80 ms, ist es 0).
-Die Figur bleibt dabei auf ihrem Feld stehen. Ist zum Vergleich und zum
-Umschalten da; das Verhalten ist bitgleich zum alten Code (`npm run ball` prüft
-das).
+**`legacy` (Standard):** eine gerade Linie durch die Mausproben der letzten
+110 ms vor dem Loslassen (ruht der Zeiger länger als 80 ms, ist es 0). Das
+Verhalten ist bitgleich zum alten Code (`npm run ball` prüft das). Der Ball war
+kurz Standard, fühlt sich aber falsch an: Er folgt dem Cursor fast direkt, und
+beim Loslassen springt die Figur zurück aufs Startfeld, weil der Flug dort
+beginnt (offene Punkte in `todo/physik/todo.md`).
 
 | Parameter | Default | Bedeutung |
 | --- | --- | --- |
-| `model` | `ball` | `ball` = Gummiband, `legacy` = Mausgeschwindigkeit der letzten 110 ms |
+| `model` | `legacy` | `legacy` = Mausgeschwindigkeit der letzten 110 ms, `ball` = Gummiband |
 | `tau` | `40` | Zeitkonstante τ des Gummibands in ms (10–200): kleiner = straffer, direkter |
 | `amax` | `300` | Beschleunigungsdeckel in Feldern/s² (20–3000): kleiner = weicher, weitere Würfe brauchen mehr Anlauf |
 
@@ -163,7 +164,7 @@ Alles Weitere steht in `src/config.ts` und lässt sich per URL überschreiben
 | `friction` | `0.5` | Reibung im Schleuder-Modus, `0` = Eis (fliegt weit), `1` = Beton (kurz) |
 | `hold` | `0` | `1` = maximale Haltezeit aktiv |
 | `holdms` | `600` | Haltezeit in ms (100–1500) |
-| `model` | `ball` | Wurfmodell: `ball` (Gummiband) oder `legacy` (Mausgeschwindigkeit) |
+| `model` | `legacy` | Wurfmodell: `legacy` (Mausgeschwindigkeit) oder `ball` (Gummiband) |
 | `tau` | `40` | Ball-Modell: Zeitkonstante in ms (10–200) |
 | `amax` | `300` | Ball-Modell: Beschleunigungsdeckel in Feldern/s² (20–3000) |
 | `anim` | `0` | `1` = Figur gleitet ins Feld, geschlagene Figur blendet aus |
@@ -174,8 +175,8 @@ Beispiele:
 ```
 ?target=fling&friction=0.2
 ?target=fling&hold=1&holdms=350
-?target=fling&model=legacy          # altes Wurfmodell
-?target=fling&tau=25&amax=600       # strafferes Gummiband, mehr Kraft
+?target=fling&model=ball            # Gummiband-Ball statt Legacy
+?target=fling&model=ball&tau=25&amax=600   # strafferes Gummiband, mehr Kraft
 ?target=arrow&hints=1&anim=1   # der alte Stand: Pfeil + Hinweise + Animation
 ?fen=r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1
 ```
@@ -266,19 +267,20 @@ npm run build    # danach liegt /measure/ in dist/measure/
 **Geführter Test (Standard, zum Verschicken):** Rechts steht nur, was als
 Nächstes zu tun ist. Vier Teile, zusammen 91 Würfe (etwa 10 Minuten): Ziel
 (30), Wiederholung (2× 8 auf dasselbe Ziel, mindestens 3 Felder, volles Brett),
-Ziel, zweite Runde (30), Absicht (15, volles Brett). In den beiden Ziel-Teilen
-wechselt die Brettgröße mit jedem Wurf zwischen 60, 80 und 100 % (jede Größe
-gleich oft) — daraus lässt sich ablesen, wie stark die Brettgröße einen Wurf
-prägt. Geworfen wird immer mit dem **Ball-Modell** und dessen Standardwerten
-(τ 40 ms, aMax 300 Felder/s²) — der Umschalter und die Regler des freien Modus
-sind hier aus, damit alle dasselbe Modell messen. Die Wurfgeschwindigkeit ist
+Ziel auf kleinerem Brett (30), Absicht (15, volles Brett). Der erste Ziel-Teil
+läuft bei 100 %, der zweite bei 70 % Brettgröße — fest für den ganzen Teil
+(ein Wechsel bei jedem Wurf war zu irritierend); daraus lässt sich ablesen, wie
+stark die Brettgröße einen Wurf prägt. Geworfen wird immer mit dem
+**Legacy-Modell** — der Umschalter und die Regler des freien Modus sind hier
+aus, damit alle dasselbe Modell messen; den Ball rechnet die Auswertung aus den
+Rohproben nach. Die Wurfgeschwindigkeit ist
 auf 32 statt 16 Felder/s gedeckelt, damit auch weite Ziele erreichbar sind
 (`physics.maxSpeed` im Wurf). Loslassen ohne Bewegung (unter 0,5 Felder/s)
 zählt nicht als Wurf. Brettgröße und Abprallen sind fest vorgegeben, zwischen
 den Teilen kommt eine Pause mit „Weiter“, am Ende ein Button zum Herunterladen
 (`measure-test-<name>-<datum>.json`) — mit Einladungslink (`?invite=`)
 stattdessen „Ergebnis hochladen“. Der Fortschritt bleibt beim Neuladen
-erhalten. Jeder Wurf trägt `protocol: "guided-v2"` und `section`. Gespeichert
+erhalten. Jeder Wurf trägt `protocol: "guided-v3"` und `section`. Gespeichert
 wird getrennt vom freien Modus (`arrowchess:measure:guided`).
 
 **Freier Modus (`?free=1`):** alle Aufgaben, Regler und Schalter, wie unten
@@ -312,14 +314,14 @@ Optik wie die übrigen Regler, gespeichert unter `arrowchess:measure:model`,
 `arrowchess:measure:tau`, `arrowchess:measure:amax`. Der aMax-Regler ist
 **logarithmisch**: 1000 Schritte von 20 bis 3000 Felder/s², jeder Schritt
 derselbe Faktor (≈ 0,5 %), also auch im unteren Bereich fein genug. Im
-geführten Test ist der Block ausgeblendet (dort gilt immer Ball mit 40 ms /
-300). Das **sichtbare Gummiband** aus `src/band.ts` erscheint auch hier beim
+geführten Test ist der Block ausgeblendet (dort gilt immer Legacy). Standard im
+freien Modus ist ebenfalls Legacy. Das **sichtbare Gummiband** aus `src/band.ts` erscheint auch hier beim
 Halten (Dicke = Wurfstärke relativ zu `MEASURE_MAX_SPEED` = 32 Felder/s, siehe
 [Wurfmodelle](#wurfmodelle)).
 
 Nach dem Loslassen rechnet die Seite den Wurf mit dem eingestellten Modell
-(Standard: der Ball aus `src/ball.ts`, also das Tempo der Figur beim Loslassen;
-`legacy`: Mausgeschwindigkeit der letzten 110 ms) und animiert ihn mit
+(Standard `legacy`: Mausgeschwindigkeit der letzten 110 ms; `ball`: das Tempo
+des Balls aus `src/ball.ts` beim Loslassen) und animiert ihn mit
 derselben Physik wie das Spiel. Die Ruheposition markiert ein kleiner Punkt;
 unter 4 Feldern/s heißt das „zu schwach“ — gespeichert wird der Wurf trotzdem.
 Die Statuszeile zählt den Block (30 Würfe), die Trefferquote im Block und die

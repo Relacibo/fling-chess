@@ -56,8 +56,8 @@
         </div>
         <p class="panel-note">
           Real throws are collected here: one gesture, one record. While
-          recording, only the release model is computed (default: ball on a
-          rubber band) – everything else runs offline via
+          recording, only the release model is computed (default: legacy,
+          the mouse speed of the last 0.11 s) – everything else runs offline via
           <code>npm run measure:eval -- file.json</code>. No swipe limit and no
           time limit: throw the way you would in the game.
         </p>
@@ -87,8 +87,8 @@
         <div id="modelBlock">
           <h2>Release model</h2>
           <div class="seg" id="throwModels">
-            <button type="button" data-model="ball" class="is-active">Ball</button>
-            <button type="button" data-model="legacy">Legacy</button>
+            <button type="button" data-model="ball">Ball</button>
+            <button type="button" data-model="legacy" class="is-active">Legacy</button>
           </div>
           <label class="ctrl" id="tauRow">
             <span>Rubber band τ</span>

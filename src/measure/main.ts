@@ -52,30 +52,29 @@ interface Section {
   key: string;
   task: Task;
   count: number;
-  /** Board size for this part (1 = as on the online page); `mix` = a new
-   * size from `MIX_SCALES` for every throw. */
-  scale: number | 'mix';
+  /** Board size for the whole part (1 = as on the online page). */
+  scale: number;
   title: string;
   text: string;
 }
 
 /** The guided protocol, in this order. Changing it means a new `GUIDED_PROTOCOL`. */
-// v2: speed cap MEASURE_MAX_SPEED instead of 16, and the two target parts
-// change the board size with every throw (how much does the board size shape a
-// throw?), instead of one part at 100 % and one at 70 %. Physics: the guided
-// test always throws with the *ball* model and its standard values (τ = 40 ms,
-// aMax = 300 fields/s²) — the free mode's model switch and sliders are off, so
-// every participant measures the same model. The raw samples are stored, so the
-// eval can still replay every other model from them.
-const GUIDED_PROTOCOL = 'guided-v2';
+// v3: speed cap MEASURE_MAX_SPEED instead of 16 (since v2); the board size is
+// fixed per part again — the first target part at 100 %, the second at 70 %
+// (v2 changed it with every throw, which was irritating). Physics: the guided
+// test always throws with the *legacy* model — the free mode's model switch and
+// sliders are off, so every participant measures the same model. The raw
+// samples are stored, so the eval can still replay every other model (ball with
+// any τ/aMax) from them.
+const GUIDED_PROTOCOL = 'guided-v3';
 const SECTIONS: readonly Section[] = [
   {
-    key: 'ziel-mix-1',
+    key: 'ziel-gross',
     task: 'target',
     count: 30,
-    scale: 'mix',
+    scale: 1,
     title: 'Target',
-    text: 'Throw the queen onto the square marked in blue: grab it, swipe towards the target, let go. Throw the way it feels natural – missing is perfectly fine. The board keeps changing its size while you do it.',
+    text: 'Throw the queen onto the square marked in blue: grab it, swipe towards the target, let go. Throw the way it feels natural – missing is perfectly fine.',
   },
   {
     key: 'wiederholung',
@@ -86,12 +85,12 @@ const SECTIONS: readonly Section[] = [
     text: 'Twice eight throws at the same target. Try to throw exactly the same way each time.',
   },
   {
-    key: 'ziel-mix-2',
+    key: 'ziel-klein',
     task: 'target',
     count: 30,
-    scale: 'mix',
-    title: 'Target, second round',
-    text: 'Once more like the first part – the board keeps changing its size.',
+    scale: 0.7,
+    title: 'Target, smaller board',
+    text: 'Once more like the first part, this time on a smaller board.',
   },
   {
     key: 'absicht',
@@ -114,8 +113,6 @@ const REPEAT_COUNT = GUIDED ? GUIDED_REPEAT : 10;
  * samples are stored, so any cap can be re-simulated later.
  */
 const MEASURE_MAX_SPEED = 32;
-/** Board sizes of the `mix` parts, each equally often (shuffled in rounds). */
-const MIX_SCALES = [0.6, 0.8, 1] as const;
 /** Friction of the online page — the eval script uses the same value. */
 const FRICTION = 0.1;
 /** Share of "target" tasks that ask for a knight jump instead of a line. */
@@ -233,7 +230,7 @@ const INTENT_NAME: Record<Intent, string> = { weak: 'weak', medium: 'medium', st
  * The model the live throw uses right now (`ball` in the guided test, the free
  * mode's switch otherwise).
  */
-let throwModel: ThrowModel = 'ball';
+let throwModel: ThrowModel = 'legacy';
 let ballTau = BALL_DEFAULT_TAU_MS;
 let ballAMax = BALL_DEFAULT_A_MAX;
 
@@ -744,10 +741,10 @@ function saveValue(key: string, value: string): void {
   }
 }
 
-/** Reads the free mode's model settings; the guided test pins ball + defaults. */
+/** Reads the free mode's model settings; the guided test pins legacy. */
 function readModelSettings(): void {
   if (GUIDED) {
-    throwModel = 'ball';
+    throwModel = 'legacy';
     ballTau = BALL_DEFAULT_TAU_MS;
     ballAMax = BALL_DEFAULT_A_MAX;
     return;
@@ -758,7 +755,7 @@ function readModelSettings(): void {
   } catch {
     stored = null;
   }
-  throwModel = stored === 'legacy' ? 'legacy' : 'ball';
+  throwModel = stored === 'ball' ? 'ball' : 'legacy';
   ballTau = storedNumber(TAU_KEY, BALL_TAU_MIN, BALL_TAU_MAX, BALL_DEFAULT_TAU_MS);
   ballAMax = storedNumber(AMAX_KEY, BALL_A_MAX_MIN, BALL_A_MAX_MAX, BALL_DEFAULT_A_MAX);
 }
@@ -774,23 +771,7 @@ let repeatDone = 0;
 let busy = false;
 let gesture: Gesture | null = null;
 
-/** Remaining sizes of the current round of `MIX_SCALES`. */
-let mixBag: number[] = [];
-
-/** The next board size of a `mix` part: every size once per round, shuffled. */
-function nextMixScale(): number {
-  if (mixBag.length === 0) {
-    mixBag = [...MIX_SCALES];
-    for (let i = mixBag.length - 1; i > 0; i -= 1) {
-      const j = Math.floor(Math.random() * (i + 1));
-      [mixBag[i], mixBag[j]] = [mixBag[j], mixBag[i]];
-    }
-  }
-  return mixBag.pop() ?? 1;
-}
-
 function prepareNext(): void {
-  if (GUIDED && SECTIONS[guide().section]?.scale === 'mix') setScale(nextMixScale());
   if (task === 'target') {
     const pair = randomPair();
     current = { task, from: pair.from, target: pair.target, intent: null };
@@ -1401,7 +1382,7 @@ function startSection(): void {
   task = section.task;
   repeatPair = null;
   repeatDone = 0;
-  if (section.scale !== 'mix') setScale(section.scale);
+  setScale(section.scale);
   guideScreenEl.hidden = true;
   guidePlayEl.hidden = false;
   lastResultEl.dataset.state = 'idle';

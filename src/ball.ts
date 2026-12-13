@@ -5,7 +5,7 @@
  * one board field, time is seconds; timestamps are milliseconds on the clock of
  * `event.timeStamp` / `performance.now()`):
  *
- * - `ball` (default): the held piece is a ball on a damped rubber band. The
+ * - `ball` (experiment, switchable): the held piece is a ball on a damped rubber band. The
  *   cursor does not move the piece directly, it moves the *target* the ball is
  *   pulled towards:
  *
@@ -21,8 +21,8 @@
  *   keep the ball moving. Holding still lets the ball settle, so letting go
  *   after a pause is a (nearly) motionless release.
  *
- * - `legacy`: today's model — a straight line through the pointer samples of the
- *   last 110 ms before the release. Kept for comparison, switchable at runtime.
+ * - `legacy` (default): a straight line through the pointer samples of the last
+ *   110 ms before the release.
  *
  * Both models return the velocity *unclamped*: every caller caps it with its own
  * limit (`clampImpulse`, 16 fields/s in the game, 32 on the measure page).

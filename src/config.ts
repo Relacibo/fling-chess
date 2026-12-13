@@ -132,15 +132,15 @@ function initialNumber(name: string, key: string, fallback: number, min: number,
 }
 
 /**
- * The throw model is `ball` by default: the held piece is a ball on a damped
- * rubber band and the cursor pulls it (see `src/ball.ts`). `legacy` brings back
- * the old straight-line estimate of the last 110 ms.
+ * The throw model is `legacy` by default: the straight-line estimate of the
+ * last 110 ms of the cursor. `ball` (held piece = ball on a damped rubber band,
+ * see `src/ball.ts`) stays switchable as an experiment.
  */
 function initialModel(): ThrowModel {
   const fromUrl = params.get('model');
   if (isThrowModel(fromUrl)) return fromUrl;
   const stored = read(KEY_MODEL);
-  return isThrowModel(stored) ? stored : 'ball';
+  return isThrowModel(stored) ? stored : 'legacy';
 }
 
 /**
@@ -153,7 +153,7 @@ function initialModel(): ThrowModel {
  *   ?target=fling       throw the piece across the board (physics)
  *   ?friction=0.2       0 = ice, 1 = concrete (fling mode)
  *   ?hold=1&holdms=450  fling mode: the piece throws itself after 450 ms
- *   ?model=legacy       fling mode: old release model instead of the ball
+ *   ?model=ball         fling mode: ball on a rubber band instead of legacy
  *   ?tau=40&amax=300    fling mode + ball: rubber band time constant and cap
  *   ?hints=1            dots/rings on all legal destinations
  *   ?anim=1             animate the move (piece slides, captures fade out)

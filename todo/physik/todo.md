@@ -39,13 +39,33 @@ Barriere auch in Issue #2 (dort teilweise überholt, siehe unten).
         Farbe nach Kraft wäre irreführend, weil ein gleichmäßiger Zug kaum
         Kraft hat, obwohl der Wurf schon am Deckel ist. Prüfung:
         `npm run ball`.
-  - [ ] Offen: τ/aMax nach Messung festlegen (braucht Messdaten); Flug vom
-        Startfeld oder von der Ballposition?; Band auch für den Gegner zeigen?
+  - [ ] **Ausprobiert, fühlt sich falsch an (13.12.2026), Standard wieder
+        `legacy`.** Zwei Probleme:
+        1. Mit τ = 40 ms ist der Ball leicht und kritisch gedämpft: Er hängt
+           nur ~2·v·τ hinter dem Cursor (bei 16 F/s ≈ 1,3 Felder), man zieht
+           ihn einfach hinter sich her.
+        2. Der Flug beginnt auf dem Startfeld, die Figur war aber schon mit dem
+           Ball unterwegs — beim Loslassen „teleportiert“ sie zurück.
+        Gewollt war ein **sehr träger Ball, der erst Tempo aufnimmt**. Grenze
+        der Physik: Wer mit Beschleunigung a auf Tempo v kommt, legt dabei
+        v²/(2a) zurück (16 F/s bei a = 100 → 1,3 Felder). Träge heißt also
+        immer: der Ball wandert, bevor er schnell ist. Ideen dafür:
+        - Flug **ab der Ballposition** statt vom Startfeld (kein Sprung mehr).
+          Braucht eine Regel gegen Hintragen, z. B. Auto-Abwurf, sobald der Ball
+          das Startfeld verlässt, und der Server prüft die Startposition.
+        - Ungedämpftes Band (nur Federkraft, gedeckelt), große Masse: Tempo
+          sammelt sich an, statt nach kurzer Zeit dem Cursor-Tempo zu folgen.
+          Ohne Dämpfung schwingt der Ball beim Stillhalten nach — beim
+          Stillhalten also langsam abbremsen oder nach X ms Ruhe nullen.
+        Erst entscheiden, ob der Ball überhaupt weiterverfolgt wird.
+  - [ ] Offen: τ/aMax nach Messung festlegen (braucht Messdaten); Band auch
+        für den Gegner zeigen?
   - [ ] Sandbox-Regler „Wischweg schrumpft“ ist mit dem Ball-Modell
         wirkungslos, weil die effektive Grenze nie unter 2 Felder fällt — der
         Regler müsste über 2 Felder hinaus zeigen oder einen Hinweis bekommen.
 - [ ] Brettgröße: Tempo mit `Feldgröße^α` normieren statt linear, α aus
-      `guided-v2` (wechselnde Brettgröße) bestimmen.
+      `guided-v3` (Ziel bei 100 % und bei 70 %) bestimmen; `guided-v2`-Daten
+      (Größe wechselt pro Wurf: 60/80/100 %) sind dafür auch brauchbar.
 
 ## Rand
 
