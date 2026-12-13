@@ -1008,7 +1008,7 @@ offenlegen.
   `ghcr.io/relacibo/fling-chess-web:latest`. Build mit `BASE_URL=/` und **ohne**
   `VITE_API_BASE`/`VITE_WS_BASE`: Frontend und API liegen auf derselben Domain,
   leere Werte heißen same-origin. Traefik verteilt die Pfade — `/api/*` und
-  `/queue` an `fling-chess-mm`, `/ws`, `/auth/*`, `/admin*` und
+  `/queue` an `fling-chess-mm`, `/ws`, `/auth/*`, `/admin*`, `/mcp` und
   `/api/measurements` an `fling-chess`, alles andere an `fling-chess-web`.
   nginx selbst proxyt nichts.
 - **Spielserver + Matchmaker:** beide auf `ovilava` hinter Traefik:
@@ -1028,9 +1028,9 @@ offenlegen.
   (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
   `PUBLIC_BASE_URL=https://fling-chess.rcbnet.work`, `ADMIN_GITHUB_IDS`) und
   `DATABASE_URL`. Ein eigener
-  Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth` und
-  `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim Matchmaker,
-  der sonst alles unter `/api` bekommt.
+  Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth`,
+  `/mcp` und `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim
+  Matchmaker, der sonst alles unter `/api` bekommt.
   Das Image `ghcr.io/relacibo/fling-chess-server:latest` baut
   `.github/workflows/server.yml` und deployt beide Services per SSH (nur bei
   Änderungen an `server/`, `matchmaker/`, `protocol/`, `Cargo.*` — ein Neustart
