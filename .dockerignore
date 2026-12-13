@@ -1,6 +1,7 @@
 node_modules/
 dist/
 target/
+server/target/
 .git/
 .github/
 *.md

@@ -124,7 +124,7 @@ async function guest(token) {
 }
 
 async function createRoom(token) {
-  const headers = { Origin: 'https://relacibo.github.io' };
+  const headers = { Origin: 'https://fling-chess.rcbnet.work' };
   if (token) headers.Authorization = `Bearer ${token}`;
   const response = await fetch(`${MM}/api/rooms`, { method: 'POST', headers });
   return { status: response.status, body: await response.json().catch(() => null), response };
@@ -149,7 +149,7 @@ async function main() {
     ...process.env,
     SESSION_SECRET,
     INVITE_SECRET,
-    ALLOWED_ORIGINS: 'https://relacibo.github.io',
+    ALLOWED_ORIGINS: 'https://fling-chess.rcbnet.work',
   };
   const root = new URL('..', import.meta.url).pathname;
   const build = spawnSync(
@@ -216,8 +216,8 @@ async function main() {
     check(roomResponse.status === 200, 'POST /api/rooms answers 200');
     check(
       roomResponse.response.headers.get('access-control-allow-origin') ===
-        'https://relacibo.github.io',
-      'the matchmaker allows the Pages origin',
+        'https://fling-chess.rcbnet.work',
+      'the matchmaker allows the deployed origin',
     );
     const room = roomResponse.body;
     check(/^[0-9a-z]{8}$/.test(room.game), `room has a game id (${room.game})`);

@@ -1,18 +1,9 @@
-name: Pages
+name: CI
 
 on:
   push:
     branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: true
+  pull_request:
 
 jobs:
   test:
@@ -55,39 +46,3 @@ jobs:
             matchmaker
             protocol
       - run: cargo test --workspace
-
-  build:
-    needs: test
-    runs-on: ubuntu-latest
-    environment: github-pages
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-
-      - run: npm ci
-
-      # Project page: assets live under /fling-chess/, the API on rcbnetwork.
-      - name: Build
-        run: npm run build
-        env:
-          BASE_URL: /fling-chess/
-          VITE_API_BASE: ${{ vars.VITE_API_BASE }}
-          VITE_WS_BASE: ${{ vars.VITE_WS_BASE }}
-
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: dist
-
-  deploy:
-    needs: build
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - id: deployment
-        uses: actions/deploy-pages@v4

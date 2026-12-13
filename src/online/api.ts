@@ -2,8 +2,9 @@
  * Base URL of the game/API server.
  *
  * Empty = same origin: in dev Vite proxies `/api` and `/ws` to the Rust
- * server, and the release server serves `dist/` itself. On GitHub Pages the
- * app lives on a different host, so the build needs an absolute URL:
+ * server, and in production the nginx container that serves `dist/` sits
+ * behind the same Traefik host as the API (fling-chess.rcbnet.work). Only a
+ * frontend on a different host needs an absolute base:
  *
  *   VITE_API_BASE=https://fling-chess.rcbnet.work
  *

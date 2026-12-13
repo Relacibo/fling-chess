@@ -76,12 +76,13 @@ export interface ConnectionHandlers {
  * Base URLs of the game server.
  *
  * Empty = same origin: in dev Vite proxies `/api` and `/ws` to the Rust
- * server, and the release server serves `dist/` itself. On GitHub Pages the
- * app lives on a different host, so the build needs absolute URLs:
+ * server, and in production Traefik sends `/api`, `/ws` and `/queue` to the
+ * Rust services and everything else to the nginx container with `dist/` — one
+ * host, `https://fling-chess.rcbnet.work`. Only a frontend on another host
+ * needs absolute URLs:
  *
  *   VITE_API_BASE=https://fling-chess.rcbnet.work
  *   VITE_WS_BASE=wss://fling-chess.rcbnet.work
- *   BASE_URL=/fling-chess/
  *
  * `API_BASE` lives in `./api` (the measure page needs it without the socket).
  */

@@ -3,8 +3,14 @@ name: Server
 on:
   push:
     branches: [main]
+    # Only the Rust side: frontend changes must not restart the game server
+    # (a restart drops every running game).
     paths:
       - 'server/**'
+      - 'matchmaker/**'
+      - 'protocol/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'Dockerfile'
       - '.github/workflows/server.yml'
   workflow_dispatch:

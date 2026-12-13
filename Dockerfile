@@ -1,7 +1,8 @@
 # Game server + matchmaker. One image, two roles:
 #   default        arrow-chess-server  (REST + WebSocket, authoritative flights)
 #   command        fling-matchmaker    (rooms and the random queue)
-# The static frontend lives on GitHub Pages.
+# The static frontend is built and served by its own image (web/Dockerfile,
+# nginx container `fling-chess-web`), on the same host as these services.
 
 FROM rust:1-slim-bookworm AS build
 WORKDIR /src

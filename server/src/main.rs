@@ -740,11 +740,13 @@ async fn clock_ticker(app: App) {
   }
 }
 
-/// CORS for the static frontend on GitHub Pages.
+/// CORS for the frontend.
 ///
-/// `ALLOWED_ORIGINS` is a comma separated list (`https://relacibo.github.io`).
-/// Unset means any origin — fine for local development, since no credentials or
-/// cookies are involved: game ids are the only secret.
+/// With the frontend on our own host the requests are same-origin (no CORS
+/// involved), so `ALLOWED_ORIGINS` is only needed for a foreign origin; the
+/// production value is `https://fling-chess.rcbnet.work`. The variable is a
+/// comma separated list. Unset means any origin — fine for local development,
+/// since no credentials or cookies are involved: game ids are the only secret.
 fn cors_layer() -> CorsLayer {
   let layer = CorsLayer::new()
     .allow_methods([Method::GET, Method::POST])
@@ -904,9 +906,9 @@ async fn main() {
   };
   tokio::spawn(clock_ticker(app.clone()));
 
-  // Only the API is used from the GitHub Pages frontend, so the CORS layer
-  // belongs on that part and not on the whole router: `/auth` and `/admin`
-  // must never answer with CORS headers.
+  // The CORS layer belongs on the API part and not on the whole router:
+  // `/auth` and `/admin` must never answer with CORS headers. The deployed
+  // frontend is same-origin anyway, so CORS only matters for foreign hosts.
   let api = Router::new()
     .route("/api/health", get(health))
     .route("/api/games", post(create_game))

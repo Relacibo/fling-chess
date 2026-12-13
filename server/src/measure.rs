@@ -11,8 +11,8 @@ use fling_protocol::{now_secs, MeasureInvite};
 
 use crate::env;
 
-/// Default base of the invite links (GitHub Pages build).
-pub const DEFAULT_LINK_BASE: &str = "https://relacibo.github.io/fling-chess";
+/// Default base of the invite links (the deployed frontend, root base).
+pub const DEFAULT_LINK_BASE: &str = "https://fling-chess.rcbnet.work";
 /// Uploads per invite id (`count(*)` of the measurements of an invite).
 pub const MAX_UPLOADS: usize = 20;
 /// Body limit of one upload: a finished guided test is well below 1 MB.

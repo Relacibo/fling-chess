@@ -7,9 +7,10 @@ import { fileURLToPath } from 'node:url';
  * belong to the matchmaker: point `ARROW_CHESS_MM` at it (default: the same
  * host, which is right for the deployed setup where both live behind one
  * hostname).
- * Prod: `npm run build` writes `dist/`, which the Rust server serves itself —
- * except on GitHub Pages, where `BASE_URL=/fling-chess/` is needed and the
- * API lives at `VITE_API_BASE` / `VITE_WS_BASE` (absolute URLs).
+ * Prod: `npm run build` writes `dist/`, which its own nginx container serves
+ * (web/Dockerfile) behind Traefik, same origin as the API — so the deployed
+ * build uses `BASE_URL=/` and leaves `VITE_API_BASE` / `VITE_WS_BASE` empty.
+ * Only a frontend on a foreign host needs those two (absolute URLs).
  */
 const serverUrl = process.env.ARROW_CHESS_SERVER ?? 'http://127.0.0.1:8080';
 const matchmakerUrl = process.env.ARROW_CHESS_MM ?? serverUrl;

@@ -264,7 +264,7 @@ Der Server braucht dafür:
 | --- | --- |
 | `INVITE_SECRET` | Secret der Einladungstokens (Schlüssel `"invite"`). **Leer oder nicht gesetzt = keine Uploads** (Antwort 503, kein Dev-Fallback) — dasselbe Secret signiert die Raumeinladungen des Matchmakers |
 | `DATABASE_URL` | PostgreSQL-Verbindung (`postgres://nutzer:passwort@host:5432/db`). Leer oder nicht gesetzt = keine Uploads und keine Verwaltung (Antwort 503 „storage not configured“); das Spiel läuft weiter |
-| `MEASURE_LINK_BASE` | Basis der gedruckten Links, Standard `https://relacibo.github.io/fling-chess` |
+| `MEASURE_LINK_BASE` | Basis der gedruckten Links, Standard `https://fling-chess.rcbnet.work` |
 
 Einen Link erzeugt das Server-Binary selbst (liest `INVITE_SECRET` und
 `DATABASE_URL`, startet keinen Server, gibt Token und Link aus und trägt die
@@ -413,12 +413,13 @@ signierte Tokens ohne Tabelle.
 - `DATABASE_URL` ist die einzige Zustandsablage: Admins, Einladungen und
   Messungen überleben ein Deploy, weil sie in PostgreSQL stehen, nicht im
   Container. Ohne Datenbank laufen nur Spiel und Login.
-- **Spieler-Login auf der Pages-Domain:** Das `fc_session`-Cookie lässt sich auf
-  `relacibo.github.io` nicht mitbenutzen — es wäre ein Third-Party-Cookie und
-  würde von Browsern blockiert. Deshalb ist der Transport getrennt: Admin-Seiten
-  laufen über das HttpOnly-Cookie, das Spiel über `Authorization` bzw. die erste
-  WebSocket-Nachricht. Beide tragen denselben `Session`-Token (`k`, `sub`,
-  `login`, `e`), nur mit verschiedenen Schlüsseln je Aufgabe.
+- **Spieler-Login auf derselben Domain:** Frontend und API laufen seit dem
+  eigenen nginx-Container unter `fling-chess.rcbnet.work`, das `fc_session`-Cookie
+  ist dort also kein Third-Party-Cookie mehr. Der Transport bleibt trotzdem
+  getrennt: Admin-Seiten laufen über das HttpOnly-Cookie, das Spiel über
+  `Authorization` bzw. die erste WebSocket-Nachricht. Beide tragen denselben
+  `Session`-Token (`k`, `sub`, `login`, `e`), nur mit verschiedenen Schlüsseln
+  je Aufgabe.
 
 ### Einen Bereich ergänzen
 
@@ -777,30 +778,40 @@ offenlegen.
 
 ## Deployment
 
-- **Frontend (GitHub Pages):** <https://relacibo.github.io/fling-chess/> (Spiel)
-  und `/sandbox/`, `/measure/`, `/prototype.html` —
-  gebaut von `.github/workflows/pages.yml` bei jedem Push auf `main`. Der Build
-  läuft mit `BASE_URL=/fling-chess/`; die API-Basis kommt aus den Repo-Variablen
-  `VITE_API_BASE` und `VITE_WS_BASE`.
-- **Spielserver + Matchmaker:** <https://fling-chess.rcbnet.work> — ein Image,
-  zwei Compose-Services auf `ovilava` hinter Traefik:
+- **Frontend:** <https://fling-chess.rcbnet.work> (Spiel) und `/sandbox/`,
+  `/measure/`, `/prototype.html` — ein eigener nginx-Container
+  (`fling-chess-web`) mit `dist/`, gebaut von `.github/workflows/web.yml` bei
+  jedem Push auf `main` (nur Frontend-Pfade) als
+  `ghcr.io/relacibo/fling-chess-web:latest`. Build mit `BASE_URL=/` und **ohne**
+  `VITE_API_BASE`/`VITE_WS_BASE`: Frontend und API liegen auf derselben Domain,
+  leere Werte heißen same-origin. Traefik verteilt die Pfade — `/api/*` und
+  `/queue` an `fling-chess-mm`, `/ws`, `/auth/*`, `/admin*` und
+  `/api/measurements` an `fling-chess`, alles andere an `fling-chess-web`.
+  nginx selbst proxyt nichts.
+- **Spielserver + Matchmaker:** beide auf `ovilava` hinter Traefik:
   `fling-chess` (WebSocket unter `/ws/:id`) und `fling-chess-mm`
   (`/api/guest`, `/api/rooms`, `/api/health`, `/queue`). Beide bekommen
   `SESSION_SECRET` (Sessions, OAuth-State und der interne Header) und
   `INVITE_SECRET` (Mess- und Raumeinladungen) aus
   `/home/reinhard/docker/fling-chess.env` — die Werte müssen auf **beiden**
   Services gleich sein, sonst passen Tokens und interner Header nicht zusammen.
-  `ALLOWED_ORIGINS` steht auf `https://relacibo.github.io`. Hinter Traefik setzt
+  `ALLOWED_ORIGINS=https://fling-chess.rcbnet.work` schadet nicht, ist für das
+  eigene Frontend aber nicht mehr nötig (same-origin braucht kein CORS); der
+  Matchmaker braucht zusätzlich `PUBLIC_APP_URL=https://fling-chess.rcbnet.work/`
+  für die Raum-Links. Hinter Traefik setzt
   der Matchmaker `TRUST_FORWARDED=1`, damit das Gast-Limit pro IP die echte
   Client-Adresse sieht (`X-Forwarded-For`, erster Eintrag).
   Nur `fling-chess` bekommt zusätzlich `/home/reinhard/docker/fling-chess-admin.env`
-  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `PUBLIC_BASE_URL`,
-  `ADMIN_GITHUB_IDS`) und `DATABASE_URL`. Ein eigener
+  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
+  `PUBLIC_BASE_URL=https://fling-chess.rcbnet.work`, `ADMIN_GITHUB_IDS`) und
+  `DATABASE_URL`. Ein eigener
   Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth` und
   `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim Matchmaker,
   der sonst alles unter `/api` bekommt.
   Das Image `ghcr.io/relacibo/fling-chess-server:latest` baut
-  `.github/workflows/server.yml` und deployt beide Services per SSH.
+  `.github/workflows/server.yml` und deployt beide Services per SSH (nur bei
+  Änderungen an `server/`, `matchmaker/`, `protocol/`, `Cargo.*` — ein Neustart
+  beendet laufende Partien).
 - **Datenbank:** Der Spielserver braucht einen eigenen Postgres. Läuft im
   Docker-Netz schon einer, bekommt er dort eine eigene Datenbank und einen
   eigenen Nutzer — kein Superuser, kein fremdes Schema:
@@ -821,15 +832,14 @@ offenlegen.
   `ARROW_CHESS_SERVER` (Standard `http://127.0.0.1:8080`) und `/api/guest`,
   `/api/rooms` sowie `/queue` an `ARROW_CHESS_MM` (Standard: dieselbe Adresse —
   lokal also `ARROW_CHESS_MM=http://127.0.0.1:8081` setzen, wenn der Matchmaker
-  mitläuft). Der Release-Server liefert `dist/` selbst aus.
+  mitläuft). Lokal liefert der Release-Server `dist/` noch selbst aus
+  (ServeDir-Fallback), in Produktion macht das `fling-chess-web`.
 
-Pages-Build von Hand:
+Frontend-Image von Hand (dasselbe, das `.github/workflows/web.yml` baut):
 
 ```bash
-BASE_URL=/fling-chess/ \
-VITE_API_BASE=https://fling-chess.rcbnet.work \
-VITE_WS_BASE=wss://fling-chess.rcbnet.work \
-npm run build
+podman build -f web/Dockerfile -t fling-chess-web .
+BASE_URL=/ npm run build     # ohne VITE_API_BASE/VITE_WS_BASE: same origin
 ```
 
 Beide Dienste lesen **`SESSION_SECRET`** und **`INVITE_SECRET`**. Daraus werden
