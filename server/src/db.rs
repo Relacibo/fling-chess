@@ -37,8 +37,8 @@ type MeasurementColumns = (i64, String, Option<String>, i64, Option<String>, Opt
 /// `(id, github_id, login, name, prefix, created_at, last_used_at, revoked)` of
 /// an API key.
 type KeyColumns = (i64, i64, Option<String>, String, String, i64, Option<i64>, bool);
-/// `(id, name, created_by, created_at, expires_at, revoked, blind)` of an invite.
-type InviteColumns = (String, Option<String>, String, i64, Option<i64>, bool, bool);
+/// `(id, name, created_by, created_at, expires_at, revoked)` of an invite.
+type InviteColumns = (String, Option<String>, String, i64, Option<i64>, bool);
 
 /// The connection pool plus every query the server makes.
 #[derive(Clone)]
@@ -88,8 +88,6 @@ pub struct InviteRecord {
   /// good until somebody revokes them.
   pub expires_at: Option<u64>,
   pub revoked: bool,
-  /// The link opens the blind test (`&test=blind`): no flight, no feedback.
-  pub blind: bool,
 }
 
 /// One measurement as the list needs it — without the body.
@@ -290,7 +288,7 @@ impl Db {
   /// Newest first, like the list renders them.
   pub async fn invites(&self) -> Result<Vec<InviteRecord>> {
     let rows: Vec<InviteColumns> = sqlx::query_as(
-      "SELECT id, name, created_by, created_at, expires_at, revoked_at IS NOT NULL, blind \
+      "SELECT id, name, created_by, created_at, expires_at, revoked_at IS NOT NULL \
        FROM measure_invites ORDER BY created_at DESC, id",
     )
     .fetch_all(&self.pool)
@@ -300,14 +298,13 @@ impl Db {
       rows
         .into_iter()
         .map(
-          |(id, name, created_by, created_at, expires_at, revoked, blind)| InviteRecord {
+          |(id, name, created_by, created_at, expires_at, revoked)| InviteRecord {
             id,
             name,
             created_by: text_id(&created_by),
             created_at: unsecs(created_at),
             expires_at: expires_at.map(unsecs),
             revoked,
-            blind,
           },
         )
         .collect(),
@@ -315,22 +312,20 @@ impl Db {
   }
 
   /// Stores the invite, or updates it when the id is already known. `expires_at`
-  /// is `None` for new invites; only legacy rows (and tests) carry one. `blind`
-  /// is updated too, so re-minting an id switches the test mode with it.
+  /// is `None` for new invites; only legacy rows (and tests) carry one.
   pub async fn add_invite(&self, record: InviteRecord) -> Result<()> {
     sqlx::query(
-      "INSERT INTO measure_invites (id, name, created_by, created_at, expires_at, blind) \
-       VALUES ($1, $2, $3, $4, $5, $6) \
+      "INSERT INTO measure_invites (id, name, created_by, created_at, expires_at) \
+       VALUES ($1, $2, $3, $4, $5) \
        ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, \
          created_by = EXCLUDED.created_by, created_at = EXCLUDED.created_at, \
-         expires_at = EXCLUDED.expires_at, blind = EXCLUDED.blind",
+         expires_at = EXCLUDED.expires_at",
     )
     .bind(&record.id)
     .bind(&record.name)
     .bind(id_text(record.created_by))
     .bind(secs(record.created_at))
     .bind(record.expires_at.map(secs))
-    .bind(record.blind)
     .execute(&self.pool)
     .await
     .map_err(failed)?;
@@ -636,7 +631,6 @@ mod tests {
       created_at,
       expires_at: None,
       revoked: false,
-      blind: false,
     }
   }
 

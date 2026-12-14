@@ -80,6 +80,7 @@ label.inline{flex-direction:row;align-items:center;gap:.4rem}
 .badge.bad{color:var(--bad);border-color:#5b2020}
 .copyrow{display:flex;gap:.4rem;align-items:center;max-width:32rem}
 .copyrow input{flex:1;min-width:0;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:.8rem}
+.table-tools{display:flex;gap:.6rem;align-items:center;margin:0 0 .6rem;flex-wrap:wrap}
 .empty{color:var(--muted);padding:.6rem 0}
 "#;
 

@@ -353,6 +353,13 @@ var label = button.textContent;\
 button.textContent = 'Kopiert';\
 setTimeout(function () { button.textContent = label; }, 1500);\
 });});});\
+document.querySelectorAll('[data-blind-all]').forEach(function (box) {\
+box.addEventListener('change', function () {\
+document.querySelectorAll('.copyrow[data-guided]').forEach(function (row) {\
+var value = row.getAttribute(box.checked ? 'data-blind' : 'data-guided');\
+row.querySelector('input[type=text]').value = value;\
+row.querySelector('[data-copy]').setAttribute('data-copy', value);\
+});});});\
 </script>";
 
 /// A page with navigation — the one layout every area uses.

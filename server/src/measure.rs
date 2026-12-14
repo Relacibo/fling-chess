@@ -77,14 +77,18 @@ pub fn signed_token(secret: Option<&[u8]>, invite: &MeasureInvite) -> Option<Str
   ))
 }
 
-/// The complete link the invited person opens; `None` like [`signed_token`].
-pub fn invite_link(
+/// Both links of an invite: the guided test and the blind test.
+///
+/// The token is the same for both — the parameter only picks the variant, so
+/// nothing about the test mode is stored with the invite. `None` like
+/// [`signed_token`] (no `INVITE_SECRET`, no link).
+pub fn invite_links(
   secret: Option<&[u8]>,
   base: &str,
   invite: &MeasureInvite,
-  blind: bool,
-) -> Option<String> {
-  Some(link_for(base, &signed_token(secret, invite)?, blind))
+) -> Option<(String, String)> {
+  let token = signed_token(secret, invite)?;
+  Some((link(base, &token), link_for(base, &token, true)))
 }
 
 /// The link the test person opens.
@@ -92,8 +96,8 @@ pub fn link(base: &str, token: &str) -> String {
   format!("{base}/measure/?invite={token}")
 }
 
-/// The same link, pointed at the blind test (`&test=blind`) when the invite is
-/// one: the page then shows no flight and no feedback, see `src/measure/main.ts`.
+/// The same link, pointed at the blind test (`&test=blind`): the page then
+/// shows no flight and no feedback, see `src/measure/main.ts`.
 pub fn link_for(base: &str, token: &str, blind: bool) -> String {
   match blind {
     true => format!("{}&test=blind", link(base, token)),

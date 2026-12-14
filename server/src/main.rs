@@ -777,7 +777,7 @@ fn cors_layer() -> CorsLayer {
   }
 }
 
-/// `mint-measure-invite [name] [--blind]` — prints token and link, then exits.
+/// `mint-measure-invite [name]` — prints token and both links, then exits.
 ///
 /// Needs `INVITE_SECRET` (the same the running server has) and `DATABASE_URL`;
 /// `MEASURE_LINK_BASE` only changes the printed link and never touches the
@@ -786,13 +786,7 @@ fn cors_layer() -> CorsLayer {
 /// nothing that no admin and no command line ever stored. There is no expiry:
 /// the invite is good until an admin revokes it.
 async fn mint_measure_invite(args: &[String]) -> ! {
-  // `--blind` may stand before or after the name; it only shapes the link
-  let blind = args.iter().any(|arg| arg == "--blind");
-  let name = args
-    .iter()
-    .find(|arg| !arg.starts_with("--"))
-    .map(|name| name.trim())
-    .filter(|name| !name.is_empty());
+  let name = args.first().map(|name| name.trim()).filter(|name| !name.is_empty());
   if name.is_some_and(|name| name.chars().count() > measure::MAX_INVITE_NAME) {
     eprintln!(
       "Der Name darf höchstens {} Zeichen lang sein",
@@ -832,7 +826,6 @@ async fn mint_measure_invite(args: &[String]) -> ! {
     created_at: now_secs(),
     expires_at: None,
     revoked: false,
-    blind,
   };
   if let Err(error) = db.add_invite(record).await {
     eprintln!("Die Einladung konnte nicht gespeichert werden: {error}");
@@ -843,7 +836,9 @@ async fn mint_measure_invite(args: &[String]) -> ! {
     println!("Name: {name}");
   }
   println!("Token: {token}");
-  println!("Link: {}", measure::link_for(&base, &token, blind));
+  // the same token opens both tests; the parameter picks the variant
+  println!("Link: {}", measure::link_for(&base, &token, false));
+  println!("Blind: {}", measure::link_for(&base, &token, true));
   std::process::exit(0);
 }
 
@@ -1026,7 +1021,6 @@ mod tests {
       created_at: now_secs(),
       expires_at: None,
       revoked: false,
-      blind: false,
     })
     .await
     .expect("invite");
@@ -1041,7 +1035,6 @@ mod tests {
       created_at: now_secs(),
       expires_at: Some(now_secs() - 1),
       revoked: false,
-      blind: false,
     })
     .await
     .expect("invite");

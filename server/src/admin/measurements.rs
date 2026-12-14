@@ -175,7 +175,6 @@ mod tests {
       created_at: now_secs(),
       expires_at: None,
       revoked: false,
-      blind: false,
     })
     .await
     .expect("invite");
