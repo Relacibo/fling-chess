@@ -297,6 +297,17 @@ stattdessen „Ergebnis hochladen“. Der Fortschritt bleibt beim Neuladen
 erhalten. Jeder Wurf trägt `protocol: "guided-v3"` und `section`. Gespeichert
 wird getrennt vom freien Modus (`arrowchess:measure:guided`).
 
+**Blindtest (`?test=blind`, mit Einladung `?test=blind&invite=<token>`):** wie
+der geführte Test, aber **die Dame bewegt sich nicht**: kein Flug, kein
+Landepunkt, kein Treffer/Daneben, keine Geschwindigkeit — nur „recorded“ und
+das nächste Ziel. 40 Ziel-Würfe (1–7 Felder und Springer) auf vollem Brett.
+Ohne Rückmeldung passen sich die Gesten keinem Wurfmodell an, also lassen sich
+alle Modelle mit `npm run measure:eval` fair auf denselben Gesten vergleichen.
+Ein stilles Loslassen zählt nicht (intern über `avg`, angezeigt wird davon
+nichts). Jeder Wurf trägt `protocol: "blind-v1"`, `section: "blind"`;
+gespeichert wird getrennt (`arrowchess:measure:blind`), dieselbe Einladung
+kann also für beide Tests hochladen.
+
 **Freier Modus (`?free=1`):** alle Aufgaben, Regler und Schalter, wie unten
 beschrieben.
 

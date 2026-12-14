@@ -13,6 +13,12 @@ Barriere auch in Issue #2 (dort teilweise überholt, siehe unten).
 ## Wurfmodell
 
 - [ ] Messdaten sammeln (~150 Ziel, ~30 Absicht, 2× Wiederholung) und auswerten.
+- [x] **Blindtest** (`/measure/?test=blind`, `blind-v1`, 14.12.2026): Dame
+      bewegt sich nicht, keine Rückmeldung — Gesten unabhängig vom Wurfmodell.
+      Die ersten zwei Messungen (`guided-v3`, Reinhard und Christian) waren mit
+      Legacy-Rückmeldung geworfen, also an Legacy angepasst.
+  - [ ] Einladungslink für den Blindtest: heute `&test=blind` von Hand an den
+        Link hängen; evtl. im Admin/MCP als Option beim Erzeugen.
 - [x] **Schnitt statt Endtempo** (`avg`, Standard seit 13.12.2026): Tempo =
       Durchschnitt des Wischs ab 0,05 Feldern vom Anfasspunkt, höchstens
       300 ms, Richtung = Gerade Start→Ende, kein Faktor. Erste Messung
@@ -84,6 +90,42 @@ Barriere auch in Issue #2 (dort teilweise überholt, siehe unten).
       Stand: als Option `wallBounce` in `src/fling.ts` (Default aus), in der
       Mess-Sandbox an (Dämpfung 0,6, Schalter). Fürs Spiel fehlen: Wert
       festlegen, Rust-Port (`server/src/fling.rs`), Fixtures.
+
+## Idee: ziehen, sobald der Gegner losgelassen hat (evtl. ohne Barriere)
+
+Noch nicht entschieden (13.12.2026), nur notiert.
+
+- [ ] Man darf werfen, sobald der Gegner **losgelassen** hat, nicht erst nach
+      der Landung. Stand heute: Der Server rechnet den Flug beim Loslassen
+      sofort aus und gibt den Zug weiter, die Uhr des Gegners läuft also schon
+      während der Animation. Nur der Client sperrt bis zur Landung
+      (`src/online/board.ts` `busy` beim pointerdown, `src/online/main.ts`
+      `board.busy`). Server ändert sich dafür kaum, es wird eher fairer.
+- [ ] Die gegnerische Figur **fliegt sichtbar weiter**, auch wenn man schon
+      greift oder wirft — nicht vorzeitig landen lassen. Dass man noch nicht
+      genau weiß, wo sie landet, ist **Teil des Witzes**: Sie fliegt noch, und
+      man macht schon seinen Zug. Das Feld ist auf dem Server aber bereits beim
+      Loslassen entschieden; nur die Animation läuft noch.
+      Ein Schummler könnte das Feld aus der Websocket-Nachricht lesen; Gewinn
+      nur ~0,5–1 s, hinnehmen (oder die Nachricht so bauen, dass der Client
+      die Bahn erst simuliert — hilft nur gegen Gelegenheitsschummeln).
+  - [ ] Offen: Darstellung, wenn der eigene Wurf mit der Figur zu tun hat, die
+        noch in der Luft ist (für den Server steht sie schon auf ihrem Feld):
+        z. B. das eigene Ziel ist ihr Landefeld (Schlag) oder sie steht im Weg
+        (Abprall). Der eigene Flug startet erst nach Greifen + Wisch, der
+        gegnerische dauert bis ~1 s — Überschneiden ist also selten, aber
+        möglich. Ideen: eigene Animation wartet an der Stelle kurz, oder die
+        fliegende Figur „kommt an“, sobald die eigene sie berührt.
+- [ ] Ausstehende Umwandlung blockiert weiter: entweder so lassen (selten)
+      oder online automatisch Dame.
+- [ ] Zeitgutschrift des Flugs an den Werfer (`server/src/game.rs`, `refund`)
+      wäre dann überflüssig → streichen.
+- [ ] **Barriere evtl. weglassen:** Sie braucht Zeit zum Zeichnen; darf der
+      Gegner sofort nach dem Loslassen werfen, wird „Barriere direkt nach dem
+      eigenen Wurf zeichnen“ ein Wettrennen. Ohne Barriere entfällt auch das
+      Ausspähen-Problem; zusammen mit „Fehlwurf rastet auf gültiges Feld ein“
+      wird das Spiel sehr flüssig. Vorschlag: nicht löschen, sondern als
+      Raum-Option (standardmäßig aus).
 
 ## Barriere
 

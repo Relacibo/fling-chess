@@ -45,9 +45,21 @@ import {
  * mode with all switches (`?free=1`). They store separately.
  */
 const GUIDED = !new URLSearchParams(window.location.search).has('free');
+/**
+ * The blind test (`?test=blind`, also with `&invite=`): a guided test in which
+ * the queen never moves — no flight, no landing point, no hit or miss, no
+ * speed. You throw at the target the way you think is right and get no feedback,
+ * so the gestures are not adapted to any release model; every model can then be
+ * replayed offline on the same, unbiased gestures.
+ */
+const BLIND = GUIDED && new URLSearchParams(window.location.search).get('test') === 'blind';
 // The keys keep the old `arrowchess:` prefix on purpose — renaming them would
 // throw away recorded measurements.
-const STORE_KEY = GUIDED ? 'arrowchess:measure:guided' : 'arrowchess:measure';
+const STORE_KEY = BLIND
+  ? 'arrowchess:measure:blind'
+  : GUIDED
+    ? 'arrowchess:measure:guided'
+    : 'arrowchess:measure';
 
 /** One part of the guided test. */
 interface Section {
@@ -69,7 +81,7 @@ interface Section {
 // samples are stored, so the eval can still replay every other model (ball with
 // any τ/aMax) from them.
 const GUIDED_PROTOCOL = 'guided-v3';
-const SECTIONS: readonly Section[] = [
+const GUIDED_SECTIONS: readonly Section[] = [
   {
     key: 'ziel-gross',
     task: 'target',
@@ -103,6 +115,26 @@ const SECTIONS: readonly Section[] = [
     text: 'No target any more: throw weak, medium or strong, as it says. How far that is, is up to you.',
   },
 ];
+/**
+ * The blind test (see `BLIND`). Changing it means a new `BLIND_PROTOCOL`.
+ * v1: 40 target throws (lines 1–7 and knight jumps) on the full board. The live
+ * model is `avg`, but only to tell a throw from a still release — nothing of it
+ * is shown.
+ */
+const BLIND_PROTOCOL = 'blind-v1';
+const BLIND_SECTIONS: readonly Section[] = [
+  {
+    key: 'blind',
+    task: 'target',
+    count: 40,
+    scale: 1,
+    title: 'Blind',
+    text: 'Throw the queen at the square marked in blue: grab it, swipe, let go – the way you think it would land there. The queen does not move and you do not see where it would land. Just throw by feel.',
+  },
+];
+const SECTIONS: readonly Section[] = BLIND ? BLIND_SECTIONS : GUIDED_SECTIONS;
+/** Protocol of the running test, stored with every throw. */
+const PROTOCOL = BLIND ? BLIND_PROTOCOL : GUIDED_PROTOCOL;
 const GUIDED_REPEAT = 8;
 /** Throws per block in the status line. */
 const BLOCK_SIZE = 30;
@@ -125,6 +157,8 @@ const BOUNCE_KEY = 'arrowchess:measure:bounce';
 const SCALE_KEY = 'arrowchess:measure:scale';
 /** Pause between the rest position and the next task, in ms. */
 const NEXT_DELAY = 850;
+/** Blind test: pause between a recorded throw and the next target, in ms. */
+const BLIND_NEXT_DELAY = 450;
 
 type Task = 'target' | 'intent' | 'repeat';
 type Intent = 'weak' | 'medium' | 'strong';
@@ -368,7 +402,7 @@ function readStore(): Store {
     // one (other parts, other physics). Park it under its own key, so nothing
     // is lost, and start over — keeping the invite.
     const older = (parsed.throws as ThrowRecord[]).find(
-      (record) => record.protocol && record.protocol !== GUIDED_PROTOCOL,
+      (record) => record.protocol && record.protocol !== PROTOCOL,
     )?.protocol;
     if (GUIDED && older) {
       window.localStorage.setItem(`${STORE_KEY}:${older}`, raw);
@@ -750,6 +784,13 @@ function saveValue(key: string, value: string): void {
 
 /** Reads the free mode's model settings; the guided test pins legacy. */
 function readModelSettings(): void {
+  if (BLIND) {
+    // nothing of it is shown; it only tells a throw from a still release
+    throwModel = 'avg';
+    ballTau = BALL_DEFAULT_TAU_MS;
+    ballAMax = BALL_DEFAULT_A_MAX;
+    return;
+  }
   if (GUIDED) {
     throwModel = 'legacy';
     ballTau = BALL_DEFAULT_TAU_MS;
@@ -1054,8 +1095,12 @@ function finishThrow(g: Gesture, up: Sample): void {
   };
   if (job.intent) record.intent = job.intent;
   if (GUIDED) {
-    record.protocol = GUIDED_PROTOCOL;
+    record.protocol = PROTOCOL;
     record.section = SECTIONS[guide().section]?.key;
+  }
+  if (BLIND) {
+    recordBlind(record);
+    return;
   }
 
   flyThrow(record.from, record.liveModel.vx, record.liveModel.vy, record.physics?.wallBounce ?? 0, (outcome, x, y, hits) => {
@@ -1096,6 +1141,27 @@ function finishThrow(g: Gesture, up: Sample): void {
       updateCursor(lastPointer.x, lastPointer.y);
     }, NEXT_DELAY);
   });
+}
+
+/**
+ * Blind test: store the throw without flying it. The queen stays on its square,
+ * nothing about the throw is shown (no landing point, no hit, no speed); after a
+ * short pause the next target comes.
+ */
+function recordBlind(record: ThrowRecord): void {
+  store.throws.push(record);
+  save();
+  clearMarks();
+  lastResultEl.dataset.state = 'idle';
+  lastResultEl.textContent = 'recorded';
+  gestureInfoEl.textContent = '';
+  paintStats();
+  window.setTimeout(() => {
+    if (afterGuidedThrow()) return; // a pause screen holds the board
+    prepareNext();
+    busy = false;
+    updateCursor(lastPointer.x, lastPointer.y);
+  }, BLIND_NEXT_DELAY);
 }
 
 /* ------------------------------------------------------------------ *
@@ -1559,11 +1625,21 @@ function showIntro(): void {
   const invited = Boolean(store.invite);
   // nothing to reset yet: the button only appears once the test runs
   guideResetEl.hidden = true;
-  showScreen(
-    `<h2>Throw test</h2>
+  const about = `about ${Math.max(2, Math.round(TOTAL / 9))} minutes`;
+  const what = BLIND
+    ? `<h2>Blind throw test</h2>
+     <p>This measures how people throw a chess piece – so that throwing in the
+     game feels more natural. You throw a queen with the mouse at marked squares,
+     but <b>the queen does not move</b>: you never see where it would land, and
+     there is no hit or miss. Just throw the way you think it would reach the
+     target.</p>
+     <p>${TOTAL} throws, ${about}.`
+    : `<h2>Throw test</h2>
      <p>This measures how people throw a chess piece – so that throwing in the
      game feels more natural. You throw a queen with the mouse onto marked squares.</p>
-     <p>There are ${SECTIONS.length} short parts, ${TOTAL} throws in total, about 10 minutes.
+     <p>There are ${SECTIONS.length} short parts, ${TOTAL} throws in total, ${about}.`;
+  showScreen(
+    `${what}
      ${
        invited
          ? 'At the end you upload the result with one click.'
@@ -1610,8 +1686,8 @@ if (GUIDED) {
   guideResetEl.addEventListener('click', resetTest);
   scaleEl.disabled = true;
   bounceEl.checked = true;
-  // the guided test measures the ball with the standard values: no switch, no
-  // sliders (see GUIDED_PROTOCOL)
+  // the guided tests pin their model: no switch, no sliders (see
+  // GUIDED_PROTOCOL / BLIND_PROTOCOL)
   modelBlockEl.hidden = true;
   const state = guide();
   if (!state.started) showIntro();
