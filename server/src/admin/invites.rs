@@ -39,6 +39,9 @@ struct CreateForm {
   /// Name of the invited person; optional, empty = no name.
   #[serde(default)]
   name: String,
+  /// The checkbox "Blindtest": HTML sends nothing when it is unchecked.
+  #[serde(default)]
+  blind: Option<String>,
 }
 
 async fn list(
@@ -98,6 +101,7 @@ async fn create(
     created_at: now_secs(),
     expires_at: None,
     revoked: false,
+    blind: form.blind.is_some(),
   };
   if let Err(error) = db.add_invite(record).await {
     tracing::warn!("cannot store invite: {error}");
@@ -186,9 +190,13 @@ fn list_page(
      <form class=\"inline\" method=\"post\" action=\"/admin/invites\">\
      <label>Name (optional)<input type=\"text\" name=\"name\" maxlength=\"{max}\" \
      placeholder=\"z. B. Anna\"></label>\
+     <label class=\"inline\"><input type=\"checkbox\" name=\"blind\" value=\"1\"> \
+     Blindtest (ohne Rückmeldung)</label>\
      <button class=\"primary\" type=\"submit\">Einladung erzeugen</button></form>\
      <p class=\"muted small\">Der Name ist nur eine Notiz für dich und füllt das Namensfeld \
-     der Messseite vor. Ohne Namen zählt allein die id.</p>",
+     der Messseite vor. Ohne Namen zählt allein die id. Der Blindtest zeigt der Person \
+     keinen Flug und keine Rückmeldung — der Link trägt dann <code>&amp;test=blind</code>, \
+     das Ergebnis kommt als Protokoll <code>blind-v1</code> zurück.</p>",
     max = MAX_INVITE_NAME,
   ));
 
@@ -199,7 +207,7 @@ fn list_page(
   }
 
   html.push_str(
-    "<table><thead><tr><th>Einladung</th><th>Name</th><th>Erstellt von</th>\
+    "<table><thead><tr><th>Einladung</th><th>Name</th><th>Test</th><th>Erstellt von</th>\
      <th>Erstellt am</th><th class=\"num\">Uploads</th><th>Status</th>\
      <th>Link</th><th></th></tr></thead><tbody>",
   );
@@ -240,8 +248,13 @@ fn list_page(
          <button class=\"danger\" type=\"submit\">Widerrufen</button></form>",
       )
     };
+    let test = if record.blind {
+      "<span class=\"badge\">Blind</span>"
+    } else {
+      "<span class=\"muted small\">Geführt</span>"
+    };
     html.push_str(&format!(
-      "<tr><td><span class=\"mono\">#{id}</span></td><td>{name}</td>\
+      "<tr><td><span class=\"mono\">#{id}</span></td><td>{name}</td><td>{test}</td>\
        <td class=\"nowrap\">{created_by}</td>\
        <td class=\"nowrap\">{created}</td>\
        <td class=\"num\"><a href=\"/admin/measurements?invite={id}\">{count}</a></td>\
@@ -260,7 +273,7 @@ fn link_block(config: &Config, record: &InviteRecord) -> String {
   let Some(token) = token_of(config, record) else {
     return "<span class=\"muted\">INVITE_SECRET fehlt</span>".to_string();
   };
-  copy_row(&measure::link(&config.link_base, &token))
+  copy_row(&measure::link_for(&config.link_base, &token, record.blind))
 }
 
 #[cfg(test)]
@@ -304,12 +317,18 @@ mod tests {
 
   /// Creates one invite through the handler, as the form does.
   async fn create_invite(admin: &Admin, name: &str) -> String {
+    create_with(admin, name, false).await
+  }
+
+  /// The same with the blind checkbox (`None` = unchecked).
+  async fn create_with(admin: &Admin, name: &str, blind: bool) -> String {
     let session = fling_protocol::user_session(7, "chef");
     let response = create(
       State(admin.clone()),
       Extension(session),
       Form(CreateForm {
         name: name.to_string(),
+        blind: blind.then(|| "1".to_string()),
       }),
     )
     .await;
@@ -351,12 +370,41 @@ mod tests {
       Extension(session),
       Form(CreateForm {
         name: "x".repeat(MAX_INVITE_NAME + 1),
+        blind: None,
       }),
     )
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(response.headers()["location"], "/admin/invites?error=name");
     assert!(db.invites().await.expect("list").is_empty());
+  }
+
+  /// The checkbox only shapes the link; the stored flag is what the list shows.
+  #[sqlx::test(migrations = "./migrations")]
+  async fn the_blind_checkbox_marks_the_invite_and_its_link(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let admin = admin(&db);
+    let guided_id = create_invite(&admin, "Geführt").await;
+    // the hint below the form mentions the parameter once; each blind link adds one
+    let (_, html) = page(crate::admin::router(admin.clone()), &cookie(&admin), "/admin/invites").await;
+    let without_blind = html.matches("test=blind").count();
+    let blind_id = create_with(&admin, "Blind", true).await;
+    let (_, html) = page(crate::admin::router(admin.clone()), &cookie(&admin), "/admin/invites").await;
+
+    let records = db.invites().await.expect("list");
+    let blind = records.iter().find(|record| record.id == blind_id).expect("blind");
+    let guided = records.iter().find(|record| record.id == guided_id).expect("guided");
+    assert!(blind.blind);
+    assert!(!guided.blind);
+
+    // the blind link carries the parameter, the other one does not; a link row
+    // writes it twice (input value and copy button), hence the +2
+    assert_eq!(html.matches("test=blind").count(), without_blind + 2);
+    assert!(html.contains(">Blind<"), "the badge is there");
+    assert!(html.contains(">Geführt<"), "the other one is marked too");
+    // and the blind checkbox is on the form
+    assert!(html.contains("name=\"blind\""));
+    assert!(html.contains("Blindtest"));
   }
 
   #[sqlx::test(migrations = "./migrations")]
@@ -425,6 +473,7 @@ mod tests {
       created_at: now_secs(),
       expires_at: None,
       revoked: false,
+      blind: false,
     })
     .await
     .expect("invite");
@@ -435,6 +484,7 @@ mod tests {
       created_at: now_secs(),
       expires_at: None,
       revoked: false,
+      blind: false,
     })
     .await
     .expect("invite");
@@ -458,6 +508,7 @@ mod tests {
       created_at: 1,
       expires_at: Some(now_secs() - 1),
       revoked: false,
+      blind: false,
     })
     .await
     .expect("invite");

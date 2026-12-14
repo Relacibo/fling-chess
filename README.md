@@ -297,7 +297,7 @@ stattdessen „Ergebnis hochladen“. Der Fortschritt bleibt beim Neuladen
 erhalten. Jeder Wurf trägt `protocol: "guided-v3"` und `section`. Gespeichert
 wird getrennt vom freien Modus (`arrowchess:measure:guided`).
 
-**Blindtest (`?test=blind`, mit Einladung `?test=blind&invite=<token>`):** wie
+**Blindtest (`?test=blind`, mit Einladung `?invite=<token>&test=blind`):** wie
 der geführte Test, aber **die Dame bewegt sich nicht**: kein Flug, kein
 Landepunkt, kein Treffer/Daneben, keine Geschwindigkeit — nur „recorded“ und
 das nächste Ziel. 40 Ziel-Würfe (1–7 Felder und Springer) auf vollem Brett.
@@ -524,11 +524,18 @@ Startseite von `/admin`) und **Ergebnisse** (`/admin/measurements`).
 Link-Basis `MEASURE_LINK_BASE` wie `mint-measure-invite`) und trägt ihn in die
 Tabelle `measure_invites` ein: die id (`#b24c52c0`, überall sichtbar) und
 optional der Name der eingeladenen Person (max. 40 Zeichen, füllt nur das
-Namensfeld der Messseite vor). Ein Ablaufdatum gibt es nicht: Der Link gilt, bis
-du ihn widerrufst. Die Tabelle zeigt Name, wer ihn erzeugt hat (GitHub-Login,
-`Kommandozeile` für `created_by: 0`), das Datum, die Zahl der Uploads (verlinkt
-auf die gefilterte Ergebnisliste), den Status (Aktiv/Widerrufen; Alt-Einträge
-mit abgelaufenem Datum sagen „Abgelaufen“) und den Link mit Kopier-Button.
+Namensfeld der Messseite vor). Die Checkbox **Blindtest** hängt dem Link
+`&test=blind` an, die Person bekommt dann den Blindtest ohne jede Rückmeldung
+(siehe [Mess-Sandbox](#mess-sandbox-measure)); das Ergebnis kommt als
+Protokoll `blind-v1` zurück. Die Spalte **Test** sagt in der Liste, was für
+eine Einladung es ist (Blind/Geführt) — das ist fest, ein nachträgliches
+Umschalten würde die Daten mischen. Ein Ablaufdatum gibt es nicht: Der Link
+gilt, bis du ihn widerrufst. Die Tabelle zeigt Name, wer ihn erzeugt hat
+(GitHub-Login, `Kommandozeile` für `created_by: 0`), das Datum, die Zahl der
+Uploads (verlinkt auf die gefilterte Ergebnisliste), den Status
+(Aktiv/Widerrufen; Alt-Einträge mit abgelaufenem Datum sagen „Abgelaufen“) und
+den Link mit Kopier-Button. Auf der Kommandozeile macht
+`mint-measure-invite [name] --blind` dasselbe.
 **Widerrufen** setzt `revoked_at`; `POST /api/measurements` antwortet dann mit
 **403**. Unbekannte und widerrufene Einladungen werden abgelehnt —
 `mint-measure-invite` trägt seine Einladung deshalb in die Datenbank ein
@@ -552,7 +559,8 @@ eingespielte `0001_init.sql` anzufassen:
   (`CHECK (github_id IS NOT NULL OR email IS NOT NULL)`)
 - `measure_invites` — `id` (die Invite-ID aus dem Token), `name` (optional),
   `created_by`, `created_at`, `expires_at` (nur noch bei Alt-Einträgen gesetzt),
-  `revoked_at`
+  `revoked_at`, `blind` (boolean, Default `false`: der Link trägt
+  `&test=blind`, `0004_invite_blind.sql`)
 - `measurements` — `id` (bigserial), `invite_id` (FK), `created_at`,
   `protocol`, `name`, `size_bytes`, `body` (jsonb), Indizes auf `invite_id` und
   `created_at`
@@ -585,7 +593,8 @@ macht ihn sofort ungültig.
   mitgeschrieben.
 - **Werkzeuge:**
   - `list_invites` — alle Einladungen mit Upload-Zahl und signiertem Link
-  - `create_invite` (optional `name`) — neue Einladung, gibt id und Link zurück
+  - `create_invite` (optional `name`, `blind`) — neue Einladung, gibt id und
+    Link zurück
   - `revoke_invite` (`invite_id`)
   - `list_measurements` (`invite_id?`, `limit?`) — nur Metadaten
   - `get_measurement` (`id`) — ein Dokument mit vollem JSON-Body

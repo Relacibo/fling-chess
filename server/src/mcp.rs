@@ -236,18 +236,22 @@ fn tools() -> Value {
   json!([
     {
       "name": "list_invites",
-      "description": "All measurement invites, newest first: id, optional name, signed link, who created it, when, whether it was revoked and how many uploads it has.",
+      "description": "All measurement invites, newest first: id, optional name, signed link, who created it, when, whether it was revoked, whether it is a blind test and how many uploads it has.",
       "inputSchema": object(json!({}), &[]),
     },
     {
       "name": "create_invite",
-      "description": "Creates a measurement invite and returns its id and link. The link opens the throw test (/measure/) and is good until it is revoked; one invite takes at most 20 uploads.",
+      "description": "Creates a measurement invite and returns its id and link. The link opens the throw test (/measure/) and is good until it is revoked; one invite takes at most 20 uploads. With blind = true the link opens the blind test: no flight, no feedback, the gestures stay unbiased (protocol blind-v1).",
       "inputSchema": object(
         json!({
           "name": {
             "type": "string",
             "description": "Optional name of the invited person (max 40 characters). It pre-fills the name field of the throw test.",
             "maxLength": MAX_INVITE_NAME,
+          },
+          "blind": {
+            "type": "boolean",
+            "description": "Open the blind test (&test=blind) instead of the guided test. Default false."
           }
         }),
         &[],
@@ -376,6 +380,7 @@ fn link_of(admin: &Admin, invite: &InviteRecord) -> Option<String> {
       i: invite.id.clone(),
       n: invite.name.clone(),
     },
+    invite.blind,
   )
 }
 
@@ -393,6 +398,7 @@ fn invite_json(
     "created_by": logins.get(&invite.created_by).cloned()
       .or_else(|| (invite.created_by != 0).then(|| format!("#{}", invite.created_by))),
     "revoked": invite.revoked,
+    "blind": invite.blind,
     "uploads": uploads,
   })
 }
@@ -421,6 +427,11 @@ async fn create_invite(admin: &Admin, db: &Db, key: &KeyRow, args: &Value) -> Va
       return tool_error(&format!("the name must be at most {MAX_INVITE_NAME} characters"));
     }
   }
+  let blind = match args.get("blind") {
+    None | Some(&Value::Null) => false,
+    Some(Value::Bool(blind)) => *blind,
+    Some(_) => return tool_error("blind must be true or false"),
+  };
   let invite = measure::new_invite(name);
   let record = InviteRecord {
     id: invite.i,
@@ -429,6 +440,7 @@ async fn create_invite(admin: &Admin, db: &Db, key: &KeyRow, args: &Value) -> Va
     created_at: now_secs(),
     expires_at: None,
     revoked: false,
+    blind,
   };
   if let Err(error) = db.add_invite(record.clone()).await {
     return tool_error(&format!("cannot store the invite: {error}"));
@@ -621,6 +633,7 @@ mod tests {
       created_at: now_secs(),
       expires_at: None,
       revoked: false,
+      blind: false,
     })
     .await
     .expect("invite");
@@ -875,6 +888,39 @@ mod tests {
     assert!(tool(admin, &token, "revoke_invite", json!({ "invite_id": "zzzz" }))
       .await["error"]
       .is_string());
+  }
+
+  /// `blind: true` gives the link of the blind test, and the list says which
+  /// kind an invite is.
+  #[sqlx::test(migrations = "./migrations")]
+  async fn a_blind_invite_gets_the_blind_link(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let token = token_for(&db, 7).await;
+    let admin = admin(&db);
+
+    let created = tool(admin.clone(), &token, "create_invite", json!({ "blind": true })).await;
+    let invite = &created["invite"];
+    assert_eq!(invite["blind"], json!(true));
+    let link = invite["link"].as_str().expect("link");
+    assert!(link.ends_with("&test=blind"), "{link}");
+    assert!(link.contains("/measure/?invite="), "{link}");
+
+    let created = tool(admin.clone(), &token, "create_invite", json!({})).await;
+    assert_eq!(created["invite"]["blind"], json!(false));
+    assert!(!created["invite"]["link"].as_str().expect("link").contains("test=blind"));
+
+    let listed = tool(admin.clone(), &token, "list_invites", json!({})).await;
+    let flags: Vec<bool> = listed["invites"]
+      .as_array()
+      .expect("invites")
+      .iter()
+      .map(|invite| invite["blind"].as_bool().expect("blind"))
+      .collect();
+    assert_eq!(flags.iter().filter(|blind| **blind).count(), 1);
+    assert_eq!(flags.len(), 2);
+
+    let refused = tool(admin, &token, "create_invite", json!({ "blind": "ja" })).await;
+    assert!(refused["error"].as_str().expect("error").contains("true or false"));
   }
 
   #[sqlx::test(migrations = "./migrations")]
