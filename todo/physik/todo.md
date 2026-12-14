@@ -37,6 +37,35 @@ Barriere auch in Issue #2 (dort teilweise überholt, siehe unten).
       sind heute unerreichbar.
 - [ ] Tempo → Weite linear oder logarithmisch statt quadratisch, damit lange
       Würfe nicht überproportional streuen.
+      **Blindtest stützt „linear“ (Messung #3, Reinhard, 40 Würfe, 14.12.2026):**
+      Die Wischdauer ist fast konstant (~65–120 ms, egal wie weit), der Wischweg
+      wächst mit der Zieldistanz (≈ 0,27 × Distanz, r = 0,86) → Tempo ∝ Distanz.
+      Die heutige Reibung (konstante Bremsung) braucht aber Tempo ∝ √Distanz:
+      kurze Würfe sind viel zu schwach (1 Feld: 2–3,5 F/s statt 7, also unter
+      `FLING_MIN_KICK`), lange passen eher. Richtung ist gut (Seitenfehler
+      0,14 Felder). Nachgerechnet (vereinfacht, Faktor jeweils auf denselben
+      Daten angepasst, also optimistisch):
+      | Daten | heute | bester Faktor | linear Weite = c·v |
+      | --- | --- | --- | --- |
+      | #3 blind | 20 % | 30 % | 55 % (c ≈ 0,30 s) |
+      | #1 geführt (Reinhard) | 45 % | 49 % | 55 % (c ≈ 0,21 s) |
+      | #2 geführt (Christian) | 18 % | 26 % | 46 % (c ≈ 0,21 s) |
+      (Modell `avg`.) **Ziel ist nicht, Blindwürfe treffen zu lassen**, sondern
+      die Form der natürlichen Erwartung abzulesen (User, 14.12.2026):
+      Potenzgesetz Tempo ≈ a·Distanz^p — blind p ≈ 0,84–1,02 (also Weite ∝
+      Tempo^1–1,2), geführt mit Rückmeldung der heutigen Physik p ≈ 0,66–0,72
+      (Weite ∝ Tempo^1,4–1,5); die heutige Physik verlangt p = 0,5 (Weite ∝
+      Tempo²). Mit Rückmeldung passen sich die Leute also nur halb an → die
+      Form ist die Erwartung, die Skala (a bzw. c) lernt man. Allgemeines
+      Bremsgesetz a = −k·|v|^q gibt Weite ∝ v^(2−q): q = 0 heute, q = 1 linear,
+      q ≈ 0,8 → v^1,2. q als Regler, Skala k als Design-Stellschraube.
+      Außerdem: Distanz wird über die **Wischlänge** kodiert (Dauer fast
+      konstant ~85 ms) — die Online-Grenze 0,5 Felder schneidet genau diese
+      Information ab.
+      Physikalisch heißt linear: geschwindigkeitsproportionale
+      Bremsung (a = −v/c, Weite = v₀·c) statt konstanter Reibung. Braucht dann
+      auch ein kleineres `FLING_MIN_KICK`. Mehr Blind-Messungen anderer Leute
+      abwarten, c aus Blinddaten bestimmen.
 - [ ] Zielhilfen prüfen: Strahl-Zielhilfe (±6–10°), Fangradius mit der Weite.
 - [ ] Mess-Sandbox: Spalten der Distanz-Tabelle sind ungleich breit (nur Optik).
 - [x] **Ball-Modell**: gehaltene Figur hängt an gedämpftem Gummiband zum

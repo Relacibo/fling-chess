@@ -504,6 +504,7 @@ boardEl.innerHTML = `
     <g class="measure-wallhits"></g>
     <circle class="measure-rest is-hidden" r="0.09" />
   </svg>
+  <svg class="overlay demo-layer" viewBox="0 0 8 8" aria-hidden="true"></svg>
 `;
 
 const squaresEl = boardEl.querySelector<HTMLDivElement>('.squares')!;
@@ -511,6 +512,7 @@ const piecesEl = boardEl.querySelector<HTMLDivElement>('.pieces')!;
 const restDot = boardEl.querySelector<SVGCircleElement>('.measure-rest')!;
 const wallHitsEl = boardEl.querySelector<SVGGElement>('.measure-wallhits')!;
 const bandLayer = boardEl.querySelector<SVGSVGElement>('svg.band-layer')!;
+const demoLayer = boardEl.querySelector<SVGSVGElement>('svg.demo-layer')!;
 /** Visible rubber band of the ball model (same drawing as the game boards). */
 const band = new Band(bandLayer);
 
@@ -1451,6 +1453,7 @@ function showScreen(html: string, button: string | null, onClick?: () => void): 
 function startSection(): void {
   const section = SECTIONS[guide().section];
   if (!section) return;
+  hideDemo();
   guideResetEl.hidden = false;
   task = section.task;
   repeatPair = null;
@@ -1529,6 +1532,13 @@ function showEnd(): void {
     guideScreenEl.append(upload);
   }
   guideScreenEl.append(download);
+  // afterwards: watch the own throws again, with the queen flying (also after
+  // the blind test, where it never moved)
+  const replay = document.createElement('a');
+  replay.className = 'guide-link guide-replay';
+  replay.href = `${import.meta.env.BASE_URL}measure/replay/?local=${BLIND ? 'blind' : 'guided'}`;
+  replay.textContent = BLIND ? 'Watch the replay – where would your throws have landed?' : 'Watch the replay';
+  guideScreenEl.append(replay);
 }
 
 /** Turns a failed upload into a sentence the test person understands. */
@@ -1621,8 +1631,67 @@ function afterGuidedThrow(): boolean {
   return true;
 }
 
+/** Start and target square of the intro demo — the same for every test person. */
+const DEMO_FROM = 3 * 8 + 1; // b5
+const DEMO_TARGET = 3 * 8 + 6; // g5
+
+/**
+ * Intro screen of the guided tests: a looping slow-motion demo of one throw on
+ * the real board, always b5 → g5. A finger moves onto the queen, a red dot shows
+ * the pressed button, the finger curls while it swipes towards the target, and
+ * lets go while still moving (the dot pops). In the normal test the queen then
+ * flies to g5; in the blind test it stays where it is. Pure SVG + CSS
+ * (`.demo-layer` in measure.css); the real piece is hidden meanwhile.
+ */
+function showDemo(): void {
+  for (const el of squareEls) el.classList.remove('origin', 'target');
+  squareEls[DEMO_FROM].classList.add('origin');
+  squareEls[DEMO_TARGET].classList.add('target');
+  pieceEl.style.visibility = 'hidden';
+  clearMarks();
+  demoLayer.innerHTML = `
+    <text x="1.5" y="3.5" class="demo-queen${BLIND ? '' : ' flies'}">♛</text>
+    <line x1="1.5" y1="3.5" x2="2.85" y2="3.5" class="demo-trail" />
+    <circle cx="2.85" cy="3.5" r="0.14" class="demo-pop" />
+    <g class="demo-hand">
+      <g transform="scale(0.018)">
+        <g class="demo-palm-group">
+          <path class="demo-palm" d="M-13 30 q0 -6 6 -6 h20 q8 0 8 8 v14 q0 12 -12 12 h-12 q-10 0 -10 -10 z" />
+          <path class="demo-thumb" d="M-13 36 q-9 -4 -10 4 q2 8 10 10 z" />
+        </g>
+        <rect class="demo-finger" x="-5" y="0" width="10" height="30" rx="5" />
+      </g>
+      <circle class="demo-dot" cx="0" cy="0" r="0.09" />
+    </g>
+    <g class="demo-badge">
+      <rect x="6.25" y="0.12" width="1.63" height="0.36" rx="0.18" />
+      <text x="7.065" y="0.3">slow motion</text>
+    </g>`;
+  demoLayer.classList.add('is-on');
+}
+
+/** Ends the intro demo and gives the board back to the task. */
+function hideDemo(): void {
+  demoLayer.classList.remove('is-on');
+  demoLayer.innerHTML = '';
+  pieceEl.style.visibility = '';
+}
+
+/** What the demo shows, in words (next to it on the intro screen). */
+function demoCaption(): string {
+  const after = BLIND
+    ? 'In this test the queen stays where it is.'
+    : 'The queen then flies from its square.';
+  return `<p class="guide-demo">Slow motion on the board: press on the queen (the
+    <b class="demo-red">red dot</b> = button held), swipe towards the target and
+    <b>let go while still moving</b>. ${after} Dragging the queen onto the target
+    and stopping there is no throw. Throw as fast as feels right for the distance –
+    the demo is slowed down.</p>`;
+}
+
 function showIntro(): void {
   const invited = Boolean(store.invite);
+  showDemo();
   // nothing to reset yet: the button only appears once the test runs
   guideResetEl.hidden = true;
   const about = `about ${Math.max(2, Math.round(TOTAL / 9))} minutes`;
@@ -1633,10 +1702,12 @@ function showIntro(): void {
      but <b>the queen does not move</b>: you never see where it would land, and
      there is no hit or miss. Just throw the way you think it would reach the
      target.</p>
+     ${demoCaption()}
      <p>${TOTAL} throws, ${about}.`
     : `<h2>Throw test</h2>
      <p>This measures how people throw a chess piece – so that throwing in the
      game feels more natural. You throw a queen with the mouse onto marked squares.</p>
+     ${demoCaption()}
      <p>There are ${SECTIONS.length} short parts, ${TOTAL} throws in total, ${about}.`;
   showScreen(
     `${what}

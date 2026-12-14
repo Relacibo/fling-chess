@@ -3,7 +3,9 @@
 //! The list reads metadata only — the bodies stay in `jsonb` until somebody
 //! downloads one; the download hands out `body::text` unchanged. The route
 //! takes the numeric id, so there is nothing to sanitise in a path any more.
-//! `?invite=<8 hex>` narrows the list to one invite.
+//! `?invite=<8 hex>` narrows the list to one invite. Every row links to the
+//! replay page (`/measure/replay/?id=<n>`), which loads the body through the
+//! download below with the same admin session.
 
 use axum::extract::{Extension, Path as UrlPath, Query, State};
 use axum::http::header::{CONTENT_DISPOSITION, CONTENT_TYPE};
@@ -72,7 +74,7 @@ async fn list(
     ));
     html.push_str(
       "<table><thead><tr><th>ID</th><th>Einladung</th><th>Protokoll</th><th>Name</th>\
-       <th class=\"num\">Größe</th><th>Datum</th></tr></thead><tbody>",
+       <th class=\"num\">Größe</th><th>Datum</th><th></th></tr></thead><tbody>",
     );
     for row in &rows {
       html.push_str(&row_html(row));
@@ -95,7 +97,8 @@ fn row_html(row: &MeasurementRow) -> String {
      <td><a href=\"/admin/measurements?invite={invite_id}\" class=\"mono\">#{invite_id}</a>\
      {invite_name}</td>\
      <td>{protocol}</td><td>{name}</td>\
-     <td class=\"num nowrap\">{size}</td><td class=\"nowrap\">{created}</td></tr>",
+     <td class=\"num nowrap\">{size}</td><td class=\"nowrap\">{created}</td>\
+     <td><a href=\"/measure/replay/?id={id}\">Replay</a></td></tr>",
     id = row.id,
     invite_id = escape(&row.invite_id),
     protocol = row
@@ -255,6 +258,7 @@ mod tests {
     assert!(html.contains("&lt;b&gt;Tester&lt;/b&gt;"));
     assert!(!html.contains("<b>Tester</b>"), "escaped only");
     assert!(html.contains("2 kB"));
+    assert!(html.contains(&format!("href=\"/measure/replay/?id={id}\"")), "replay link");
     // the tabs are there, "Ergebnisse" is the active one
     assert!(html.contains("nav class=\"tabs\""));
     assert!(html.contains("class=\"active\">Ergebnisse</a>"));

@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="en" class="fling measure replay">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Fling Chess – Throw replay</title>
+  </head>
+  <body>
+    <main class="app sandbox-app measure-app">
+      <div class="frame">
+        <div class="board" id="board"></div>
+      </div>
+
+      <aside class="panel">
+        <header class="bar">
+          <div class="status">
+            <span class="turn"></span>
+            <span id="throwTitle">Throw replay</span>
+          </div>
+          <div class="actions">
+            <a class="bar-link" href="/measure/">Throw test</a>
+            <a class="bar-link" href="/">Game</a>
+          </div>
+        </header>
+
+        <div class="panel-head">
+          <h1>Throw replay</h1>
+        </div>
+        <p class="panel-note" id="sourceInfo">No throws loaded.</p>
+        <p class="panel-hint replay-problem" id="problem" hidden></p>
+        <div class="replay-sources">
+          <button type="button" id="loadGuided">My test</button>
+          <button type="button" id="loadBlind">My blind test</button>
+          <button type="button" id="loadFree">My free throws</button>
+          <label class="replay-file">
+            <span>JSON file…</span>
+            <input type="file" id="file" accept="application/json,.json" />
+          </label>
+        </div>
+
+        <h2>Playback</h2>
+        <div class="replay-nav">
+          <button type="button" id="prev" title="Previous throw (←)">◀</button>
+          <button type="button" id="play" title="Play / again (space)">▶ Play</button>
+          <button type="button" id="next" title="Next throw (→)">▶</button>
+          <span class="replay-index" id="index">–</span>
+        </div>
+        <div class="seg" id="speeds">
+          <button type="button" data-speed="1">1×</button>
+          <button type="button" data-speed="0.5">½×</button>
+          <button type="button" data-speed="0.25" class="is-active">¼×</button>
+          <button type="button" data-speed="0.1">⅒×</button>
+        </div>
+        <label class="check">
+          <input type="checkbox" id="autoplay" />
+          <span>Play all throws one after another</span>
+        </label>
+        <div class="replay-current" id="current">–</div>
+
+        <h2>Release model</h2>
+        <div class="seg" id="models">
+          <button type="button" data-model="avg" class="is-active">Average</button>
+          <button type="button" data-model="legacy">Legacy</button>
+          <button type="button" data-model="ball">Ball</button>
+        </div>
+        <label class="ctrl">
+          <span>Compare with (black queen)</span>
+          <select id="compare">
+            <option value="">–</option>
+            <option value="avg">Average</option>
+            <option value="legacy">Legacy</option>
+            <option value="ball">Ball</option>
+          </select>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="online" />
+          <span>Online limits (0.5 squares / 250 ms)</span>
+        </label>
+        <label class="check">
+          <input type="checkbox" id="gamePhysics" />
+          <span>Game physics (cap 16/s, no bounce)</span>
+        </label>
+        <p class="panel-hint">
+          Only the input is replayed: the recorded pointer samples go through the
+          chosen model and the same flight physics as the game. A throw made with
+          feedback from one model shows what the same hand would have done with
+          another — not how the person would have thrown with it.
+        </p>
+
+        <h2>All throws</h2>
+        <div id="summary" class="replay-summary">–</div>
+        <div class="replay-list-wrap">
+          <table class="measure-table replay-list" id="list"></table>
+        </div>
+      </aside>
+    </main>
+    <script type="module" src="/src/measure/replay.ts"></script>
+  </body>
+</html>

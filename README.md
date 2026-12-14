@@ -297,6 +297,14 @@ stattdessen „Ergebnis hochladen“. Der Fortschritt bleibt beim Neuladen
 erhalten. Jeder Wurf trägt `protocol: "guided-v3"` und `section`. Gespeichert
 wird getrennt vom freien Modus (`arrowchess:measure:guided`).
 
+**Startbildschirm (beide Tests):** Auf dem echten Brett läuft in Schleife eine
+Zeitlupen-Vorführung eines Wurfs, immer **b5 → g5** (für alle gleich): ein
+Finger fährt auf die Dame, ein roter Punkt zeigt die gedrückte Taste, der
+Finger krümmt sich beim Wischen und lässt noch in der Bewegung los (der Punkt
+„ploppt“). Im normalen Test fliegt die Dame danach nach g5, im Blindtest bleibt
+sie stehen. Reines SVG + CSS (`showDemo()` in `src/measure/main.ts`,
+`.demo-layer` in `measure.css`); mit `prefers-reduced-motion` steht das Bild.
+
 **Blindtest (`?test=blind`, mit Einladung `?invite=<token>&test=blind`):** wie
 der geführte Test, aber **die Dame bewegt sich nicht**: kein Flug, kein
 Landepunkt, kein Treffer/Daneben, keine Geschwindigkeit — nur „recorded“ und
@@ -307,6 +315,22 @@ Ein stilles Loslassen zählt nicht (intern über `avg`, angezeigt wird davon
 nichts). Jeder Wurf trägt `protocol: "blind-v1"`, `section: "blind"`;
 gespeichert wird getrennt (`arrowchess:measure:blind`), dieselbe Einladung
 kann also für beide Tests hochladen.
+
+**Replay (`/measure/replay/`):** spielt aufgenommene Würfe auf dem Brett
+nach — den Cursorweg in echter Zeit oder Zeitlupe (1×, ½×, ¼×, ⅒×), das
+Loslassen und den Flug. Nur die Eingabe zählt: die gespeicherten Mausproben
+laufen durch das gewählte Wurfmodell (Schnitt, Legacy, Ball) und dieselbe
+Flugphysik wie im Spiel; ein zweites Modell lässt sich als schwarze Dame
+daneben legen. Schalter für die Online-Grenzen (0,5 Felder / 250 ms) und für
+Spielphysik (Deckel 16, kein Abprallen) statt „wie aufgenommen“. Unter 4
+Feldern/s gilt der Wurf wie im Spiel als kein Wurf (die Dame bleibt stehen).
+Dazu Trefferquote und mittlerer Weitenfehler pro Modell und eine Liste aller
+Würfe. Quellen: die eigenen Würfe aus dem Browser (`?local=guided|blind|free`,
+Link auf dem Endbildschirm beider Tests — nach dem Blindtest sieht man so zum
+ersten Mal, wo die Würfe gelandet wären), eine JSON-Datei, oder für Admins eine
+hochgeladene Messung (`?id=<n>`, „Replay“ in der Ergebnisliste; geladen über
+`/admin/measurements/<n>` mit der Admin-Session, ohne Login gibt es einen
+Login-Link). Rechenkern ohne DOM: `src/measure/replay-core.ts`.
 
 **Freier Modus (`?free=1`):** alle Aufgaben, Regler und Schalter, wie unten
 beschrieben.

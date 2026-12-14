@@ -23,6 +23,9 @@ export default defineConfig({
       '^/queue': { target: matchmakerUrl.replace(/^http/, 'ws'), ws: true },
       '/api': { target: serverUrl, changeOrigin: true },
       '/ws': { target: serverUrl.replace(/^http/, 'ws'), ws: true },
+      // admin backend and login (the replay page loads uploads from there)
+      '/admin': { target: serverUrl, changeOrigin: true },
+      '/auth': { target: serverUrl, changeOrigin: true },
     },
   },
   build: {
@@ -32,6 +35,7 @@ export default defineConfig({
         prototype: fileURLToPath(new URL('./prototype.html', import.meta.url)),
         sandbox: fileURLToPath(new URL('./sandbox/index.html', import.meta.url)),
         measure: fileURLToPath(new URL('./measure/index.html', import.meta.url)),
+        replay: fileURLToPath(new URL('./measure/replay/index.html', import.meta.url)),
       },
     },
   },
