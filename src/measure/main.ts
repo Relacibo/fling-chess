@@ -1640,7 +1640,8 @@ const DEMO_TARGET = 3 * 8 + 6; // g5
  * the real board, always b5 → g5. A finger moves onto the queen, a red dot shows
  * the pressed button, the finger curls while it swipes towards the target, and
  * lets go while still moving (the dot pops). In the normal test the queen then
- * flies to g5; in the blind test it stays where it is. Pure SVG + CSS
+ * flies to g5; in the blind test it follows the finger while dragging, drifts a
+ * little further and fades out. Pure SVG + CSS
  * (`.demo-layer` in measure.css); the real piece is hidden meanwhile.
  */
 function showDemo(): void {
@@ -1650,14 +1651,14 @@ function showDemo(): void {
   pieceEl.style.visibility = 'hidden';
   clearMarks();
   demoLayer.innerHTML = `
-    <text x="1.5" y="3.5" class="demo-queen${BLIND ? '' : ' flies'}">♛</text>
+    <text x="1.5" y="3.5" class="demo-queen${BLIND ? ' dragged' : ' flies'}">♛</text>
     <line x1="1.5" y1="3.5" x2="2.85" y2="3.5" class="demo-trail" />
     <circle cx="2.85" cy="3.5" r="0.14" class="demo-pop" />
     <g class="demo-hand">
       <g transform="scale(0.018)">
         <g class="demo-palm-group">
-          <path class="demo-palm" d="M-13 30 q0 -6 6 -6 h20 q8 0 8 8 v14 q0 12 -12 12 h-12 q-10 0 -10 -10 z" />
-          <path class="demo-thumb" d="M-13 36 q-9 -4 -10 4 q2 8 10 10 z" />
+          <path class="demo-palm" d="M-8 30 q0 -6 6 -6 h20 q8 0 8 8 v14 q0 12 -12 12 h-12 q-10 0 -10 -10 z" />
+          <path class="demo-thumb" d="M-8 36 q-9 -4 -10 4 q2 8 10 10 z" />
         </g>
         <rect class="demo-finger" x="-5" y="0" width="10" height="30" rx="5" />
       </g>
@@ -1680,7 +1681,7 @@ function hideDemo(): void {
 /** What the demo shows, in words (next to it on the intro screen). */
 function demoCaption(): string {
   const after = BLIND
-    ? 'In this test the queen stays where it is.'
+    ? 'In this test the queen only follows your drag and then disappears – it stays on its square.'
     : 'The queen then flies from its square.';
   return `<p class="guide-demo">Slow motion on the board: press on the queen (the
     <b class="demo-red">red dot</b> = button held), swipe towards the target and

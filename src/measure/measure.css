@@ -404,6 +404,11 @@ input.locked {
   animation: demo-queen 5s infinite;
 }
 
+/* blind test: the queen follows the finger during the drag, then snaps back */
+.demo-layer .demo-queen.dragged {
+  animation: demo-queen-dragged 5s infinite;
+}
+
 .demo-layer .demo-badge rect {
   fill: rgba(16, 18, 24, 0.78);
 }
@@ -613,6 +618,40 @@ input.locked {
   }
 }
 
+/* blind test: dragged along with the hand, keeps the release speed for about
+   two squares while fading out, then starts over on b5 */
+@keyframes demo-queen-dragged {
+  0%,
+  26% {
+    transform: translate(0, 0);
+    opacity: 1;
+    animation-timing-function: ease-in-out;
+  }
+  32% {
+    transform: translate(0, 0);
+    opacity: 1;
+    animation-timing-function: ease-in;
+  }
+  58% {
+    transform: translate(1.35px, 0);
+    opacity: 1;
+    animation-timing-function: linear;
+  }
+  80% {
+    transform: translate(3.35px, 0);
+    opacity: 0;
+  }
+  81% {
+    transform: translate(0, 0);
+    opacity: 0;
+  }
+  91%,
+  100% {
+    transform: translate(0, 0);
+    opacity: 1;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .demo-layer .demo-hand,
   .demo-layer .demo-finger,
@@ -620,7 +659,8 @@ input.locked {
   .demo-layer .demo-dot,
   .demo-layer .demo-trail,
   .demo-layer .demo-pop,
-  .demo-layer .demo-queen.flies {
+  .demo-layer .demo-queen.flies,
+  .demo-layer .demo-queen.dragged {
     animation: none;
   }
 
