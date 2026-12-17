@@ -306,7 +306,7 @@ async function main() {
     const silent = await connect(queueUrl);
     const silentError = await silent.next(byType('error'));
     check(
-      typeof silentError.message === 'string' && silentError.message.includes('Gast-Token'),
+      typeof silentError.message === 'string' && silentError.message.includes('keine Suche'),
       `the queue refuses a socket without auth: ${silentError.message}`,
     );
     silent.close();

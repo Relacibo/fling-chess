@@ -61,6 +61,8 @@ struct Waiter {
   id: u64,
   /// The subject that waits — the seat it will get belongs to it.
   sub: String,
+  /// Login of a signed-in player for the clocks; `None` for guests.
+  name: Option<String>,
   tx: mpsc::UnboundedSender<String>,
 }
 
@@ -134,6 +136,7 @@ impl App {
     seat: Option<Seat>,
     sub: &str,
     exact: bool,
+    name: Option<&str>,
   ) -> Result<Option<Seat>, String> {
     let request = self
       .client
@@ -142,6 +145,7 @@ impl App {
       .json(&json!({
         "seat": seat.map(Seat::as_str),
         "sub": sub,
+        "name": name,
         "exact": exact,
       }));
     let response = request
@@ -224,6 +228,16 @@ fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     .and_then(|value| value.strip_prefix("Bearer "))
     .map(str::trim)
     .filter(|token| !token.is_empty())
+}
+
+/// The display name of a session for a seat: the login of a real user, none
+/// for guests.
+fn session_name(session: &Session) -> Option<&str> {
+  if session.is_guest() {
+    None
+  } else {
+    session.login.as_deref()
+  }
 }
 
 /// Client IP for the guest limit: the first `X-Forwarded-For` entry only when
@@ -411,7 +425,16 @@ async fn create_room(State(app): State<Arc<App>>, headers: HeaderMap) -> Respons
     Ok(game) => game,
     Err(message) => return api_error(StatusCode::BAD_GATEWAY, &message),
   };
-  match app.claim(&game, Some(Seat::W), &session.sub, false).await {
+  match app
+    .claim(
+      &game,
+      Some(Seat::W),
+      &session.sub,
+      false,
+      session_name(&session),
+    )
+    .await
+  {
     Ok(Some(Seat::W)) => {
       let seat = app.room_invite(&game, RoomRole::B);
       let spectator = app.room_invite(&game, RoomRole::Spectator);
@@ -457,7 +480,10 @@ async fn join_room(
     .and_then(|invite| app.invite_seat(&game, invite));
   // exact: an invitation names one seat; without one only the seat this
   // subject already holds counts
-  match app.claim(&game, seat, &session.sub, true).await {
+  match app
+    .claim(&game, seat, &session.sub, true, session_name(&session))
+    .await
+  {
     Ok(seat) => Json(json!({
       "game": game,
       "seat": seat.map(|seat| seat.as_str()),
@@ -479,7 +505,7 @@ async fn queue_handler(ws: WebSocketUpgrade, State(app): State<Arc<App>>) -> Res
 ///
 /// Browsers cannot set headers on a websocket, and a token in the URL would end
 /// up in every access log: the session travels as the first message.
-async fn read_auth(incoming: &mut SplitStream<WebSocket>, keys: &Keys) -> Option<String> {
+async fn read_auth(incoming: &mut SplitStream<WebSocket>, keys: &Keys) -> Option<Session> {
   let frame = tokio::time::timeout(AUTH_TIMEOUT, incoming.next()).await;
   let Ok(Some(Ok(Message::Text(text)))) = frame else {
     return None;
@@ -492,7 +518,6 @@ async fn read_auth(incoming: &mut SplitStream<WebSocket>, keys: &Keys) -> Option
     .get("token")
     .and_then(Value::as_str)
     .and_then(|token| verify_session(keys.session(), token))
-    .map(|session| session.sub)
 }
 
 async fn handle_queue(socket: WebSocket, app: Arc<App>) {
@@ -500,8 +525,8 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
   let (tx, mut rx) = mpsc::unbounded_channel::<String>();
   let (mut sender, mut incoming) = socket.split();
 
-  let Some(sub) = read_auth(&mut incoming, &app.config.keys).await else {
-    const REASON: &str = "Ohne gültiges Gast-Token keine Suche – bitte die Seite neu laden.";
+  let Some(session) = read_auth(&mut incoming, &app.config.keys).await else {
+    const REASON: &str = "Ohne gültige Anmeldung keine Suche – bitte die Seite neu laden.";
     let _ = sender
       .send(Message::Text(
         json!({ "type": "error", "message": REASON }).to_string().into(),
@@ -515,6 +540,8 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
       .await;
     return;
   };
+  let name = session_name(&session).map(str::to_string);
+  let sub = session.sub;
 
   // Pair with the oldest waiter, skipping ones whose socket already vanished
   // and (unless self play is allowed) the same browser.
@@ -524,6 +551,7 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
       app.queue.lock().unwrap().push(Waiter {
         id,
         sub,
+        name,
         tx: tx.clone(),
       });
       break;
@@ -534,6 +562,7 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
       queue.push(Waiter {
         id,
         sub,
+        name,
         tx: tx.clone(),
       });
       break;
@@ -547,7 +576,16 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
         break;
       }
     };
-    match app.claim(&game, Some(Seat::W), &partner.sub, false).await {
+    match app
+      .claim(
+        &game,
+        Some(Seat::W),
+        &partner.sub,
+        false,
+        partner.name.as_deref(),
+      )
+      .await
+    {
       Ok(Some(Seat::W)) => {}
       other => {
         let message = other
@@ -559,7 +597,10 @@ async fn handle_queue(socket: WebSocket, app: Arc<App>) {
         continue;
       }
     }
-    match app.claim(&game, Some(Seat::B), &sub, false).await {
+    match app
+      .claim(&game, Some(Seat::B), &sub, false, name.as_deref())
+      .await
+    {
       Ok(Some(Seat::B)) => {}
       other => {
         let message = other

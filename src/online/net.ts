@@ -54,6 +54,8 @@ export interface ServerState {
   barrier: BarrierLine | null;
   /** Which colour each seat plays (a rematch swaps them). */
   colors: { w: 'w' | 'b'; b: 'w' | 'b' };
+  /** Login names of the players per colour; `null` for guests. */
+  players: { w: string | null; b: string | null };
 }
 
 export type ServerMessage =
@@ -189,7 +191,7 @@ export function joinQueue(
       .then(({ token }) => {
         if (!closed) socket.send(JSON.stringify({ type: 'auth', token }));
       })
-      .catch(() => onError('Guest token unavailable – please reload the page'));
+      .catch(() => onError('Identity unavailable – please reload the page'));
   });
 
   socket.addEventListener('message', (event) => {
@@ -255,7 +257,7 @@ export class Connection {
           this.handlers.onOpen();
         })
         .catch(() => {
-          this.handlers.onError('Guest token unavailable – please reload the page');
+          this.handlers.onError('Identity unavailable – please reload the page');
         });
     });
 

@@ -28,8 +28,8 @@ ENV PORT=8080
 #                   internal header between matchmaker and game server
 #   INVITE_SECRET   measurement invites and room invitations
 # Only the game server additionally uses:
-#   DATABASE_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, PUBLIC_BASE_URL,
-#   ADMIN_GITHUB_IDS
+#   DATABASE_URL, GITHUB_CLIENT_ID, GITHUB_CLIENT_SECRET, LICHESS_CLIENT_ID,
+#   PUBLIC_BASE_URL, ADMIN_GITHUB_IDS
 # Both secrets are required outside local development: the binary refuses to
 # start without them (PUBLIC_BASE_URL decides what "local" means).
 EXPOSE 8080

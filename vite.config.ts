@@ -36,6 +36,7 @@ export default defineConfig({
         sandbox: fileURLToPath(new URL('./sandbox/index.html', import.meta.url)),
         measure: fileURLToPath(new URL('./measure/index.html', import.meta.url)),
         replay: fileURLToPath(new URL('./measure/replay/index.html', import.meta.url)),
+        account: fileURLToPath(new URL('./account.html', import.meta.url)),
       },
     },
   },

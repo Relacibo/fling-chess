@@ -190,7 +190,10 @@ async fn add(
     let Some(auth) = admin.auth.config() else {
       return crate::auth::not_configured();
     };
-    let user = match auth.github.user_by_login(login.clone()).await {
+    let Some(github) = auth.github.as_ref() else {
+      return crate::auth::not_configured();
+    };
+    let user = match github.oauth.user_by_login(login.clone()).await {
       Ok(user) => user,
       Err(error) => {
         tracing::warn!("cannot resolve GitHub user {login}: {error}");

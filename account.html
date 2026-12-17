@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en" class="online account-page">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark" />
+    <link rel="icon" href="data:," />
+    <title>Fling Chess – Account</title>
+  </head>
+  <body>
+    <main class="app account-app">
+      <section class="account-panel">
+        <header class="account-head">
+          <div>
+            <h1>Account</h1>
+            <p class="account-sub" id="accountSub">Loading …</p>
+          </div>
+          <a class="account-back" href="/">Back to game</a>
+        </header>
+        <div class="account-notice" id="accountNotice" hidden></div>
+        <section id="signedOut" hidden>
+          <p class="lobby-text">Sign in to manage your account.</p>
+          <div class="account-actions" id="signedOutActions"></div>
+        </section>
+        <section id="signedIn" hidden>
+          <h2>Connections</h2>
+          <p class="lobby-text">
+            These logins open this account. Removing a connection keeps the account
+            and its other logins; at least one must remain.
+          </p>
+          <div class="account-connections" id="connections"></div>
+          <div class="account-link-actions" id="linkActions" hidden>
+            <h3>Link another login</h3>
+            <div class="account-actions" id="linkButtons"></div>
+          </div>
+          <h2>Danger zone</h2>
+          <div class="account-danger">
+            <p class="lobby-text">
+              Deleting the account removes all connections. Signing in again later
+              creates a new, empty account.
+            </p>
+            <button type="button" id="deleteAccount">Delete account</button>
+          </div>
+        </section>
+      </section>
+    </main>
+    <script type="module" src="/src/account/main.ts"></script>
+  </body>
+</html>

@@ -18,8 +18,12 @@ use serde_json::Value;
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::types::Json;
 
-use crate::auth::{Accounts, Answer};
+use crate::auth::{
+  AccountView, Accounts, Answer, ConnectionView, DeleteOutcome, LinkOutcome, LoginAccount,
+  UnlinkOutcome,
+};
 use crate::measure::MAX_UPLOADS;
+use fling_protocol::Provider;
 
 /// Connections in the pool: one server, a handful of admin pages.
 const MAX_CONNECTIONS: u32 = 5;
@@ -39,6 +43,8 @@ type MeasurementColumns = (i64, String, Option<String>, i64, Option<String>, Opt
 type KeyColumns = (i64, i64, Option<String>, String, String, i64, Option<i64>, bool);
 /// `(id, name, created_by, created_at, expires_at, revoked)` of an invite.
 type InviteColumns = (String, Option<String>, String, i64, Option<i64>, bool);
+/// `(id, provider, provider_id, login, created_at)` of an OAuth connection.
+type ConnectionColumns = (i64, String, String, String, i64);
 
 /// The connection pool plus every query the server makes.
 #[derive(Clone)]
@@ -279,6 +285,279 @@ impl Db {
     .map_err(failed)?
     .rows_affected();
     Ok(bound > 0)
+  }
+
+  /* ---------------------------------------------------------------- *
+   * player accounts and their OAuth connections
+   * ---------------------------------------------------------------- */
+
+  /// Finds the account behind a provider identity or creates a new one, and
+  /// refreshes the display login.
+  pub async fn find_or_create_account(
+    &self,
+    provider: Provider,
+    provider_id: &str,
+    login: &str,
+  ) -> Result<LoginAccount> {
+    let mut tx = self.pool.begin().await.map_err(failed)?;
+    let provider = provider.as_str();
+    let existing: Option<(i64, i64, Option<i64>)> = sqlx::query_as(
+      "SELECT c.id, c.user_id, u.deleted_at FROM user_connections c \
+       JOIN users u ON u.id = c.user_id \
+       WHERE c.provider = $1 AND c.provider_id = $2 FOR UPDATE OF c",
+    )
+    .bind(provider)
+    .bind(provider_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if let Some((connection_id, user_id, deleted_at)) = existing {
+      if deleted_at.is_some() {
+        return Err("account is deleted".to_string());
+      }
+      sqlx::query("UPDATE user_connections SET login = $1 WHERE id = $2")
+        .bind(login)
+        .bind(connection_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+      sqlx::query("UPDATE users SET login = $1 WHERE id = $2")
+        .bind(login)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+      tx.commit().await.map_err(failed)?;
+      return Ok(LoginAccount {
+        id: unsecs(user_id),
+        login: login.to_string(),
+      });
+    }
+    let now = now_secs();
+    let user_id: i64 = sqlx::query_scalar(
+      "INSERT INTO users (login, created_at) VALUES ($1, $2) RETURNING id",
+    )
+    .bind(login)
+    .bind(now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(failed)?;
+    sqlx::query(
+      "INSERT INTO user_connections (user_id, provider, provider_id, login, created_at) \
+       VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(user_id)
+    .bind(provider)
+    .bind(provider_id)
+    .bind(login)
+    .bind(now)
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(LoginAccount {
+      id: unsecs(user_id),
+      login: login.to_string(),
+    })
+  }
+
+  /// The active account with all its connections, or `None` when deleted or
+  /// unknown.
+  pub async fn load_account(&self, account_id: u64) -> Result<Option<AccountView>> {
+    let row: Option<(i64, String, i64)> = sqlx::query_as(
+      "SELECT id, login, created_at FROM users WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(secs(account_id))
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(failed)?;
+    let Some((id, login, created_at)) = row else {
+      return Ok(None);
+    };
+    let connections: Vec<ConnectionColumns> = sqlx::query_as(
+      "SELECT id, provider, provider_id, login, created_at \
+       FROM user_connections WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(id)
+    .fetch_all(&self.pool)
+    .await
+    .map_err(failed)?;
+    Ok(Some(AccountView {
+      id: unsecs(id),
+      login,
+      created_at: unsecs(created_at),
+      connections: connections.into_iter().map(connection_view).collect(),
+    }))
+  }
+
+  /// Links a provider identity to an existing account. One provider per
+  /// account, one account per provider identity.
+  pub async fn link_account_connection(
+    &self,
+    account_id: u64,
+    provider: Provider,
+    provider_id: &str,
+    login: &str,
+  ) -> Result<LinkOutcome> {
+    let mut tx = self.pool.begin().await.map_err(failed)?;
+    let active: Option<String> = sqlx::query_scalar(
+      "SELECT login FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(secs(account_id))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if active.is_none() {
+      return Ok(LinkOutcome::AccountNotFound);
+    }
+    let provider_text = provider.as_str();
+    let existing: Option<(i64, i64)> = sqlx::query_as(
+      "SELECT id, user_id FROM user_connections \
+       WHERE provider = $1 AND provider_id = $2 FOR UPDATE",
+    )
+    .bind(provider_text)
+    .bind(provider_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if let Some((connection_id, owner_id)) = existing {
+      if unsecs(owner_id) == account_id {
+        sqlx::query("UPDATE user_connections SET login = $1 WHERE id = $2")
+          .bind(login)
+          .bind(connection_id)
+          .execute(&mut *tx)
+          .await
+          .map_err(failed)?;
+        tx.commit().await.map_err(failed)?;
+        return Ok(LinkOutcome::AlreadyLinkedHere);
+      }
+      return Ok(LinkOutcome::LinkedToOtherAccount);
+    }
+    let provider_taken: bool = sqlx::query_scalar(
+      "SELECT EXISTS (SELECT 1 FROM user_connections WHERE user_id = $1 AND provider = $2)",
+    )
+    .bind(secs(account_id))
+    .bind(provider_text)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(failed)?;
+    if provider_taken {
+      return Ok(LinkOutcome::ProviderInUse);
+    }
+    sqlx::query(
+      "INSERT INTO user_connections (user_id, provider, provider_id, login, created_at) \
+       VALUES ($1, $2, $3, $4, $5)",
+    )
+    .bind(secs(account_id))
+    .bind(provider_text)
+    .bind(provider_id)
+    .bind(login)
+    .bind(now_secs())
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(LinkOutcome::Linked)
+  }
+
+  /// Removes one connection, unless it is the account's last one.
+  pub async fn remove_account_connection(
+    &self,
+    account_id: u64,
+    connection_id: i64,
+  ) -> Result<UnlinkOutcome> {
+    let mut tx = self.pool.begin().await.map_err(failed)?;
+    let user_login: Option<String> = sqlx::query_scalar(
+      "SELECT login FROM users WHERE id = $1 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(secs(account_id))
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let Some(user_login) = user_login else {
+      return Ok(UnlinkOutcome::NotFound);
+    };
+    let connections: Vec<(i64, String)> = sqlx::query_as(
+      "SELECT id, login FROM user_connections WHERE user_id = $1 ORDER BY created_at, id",
+    )
+    .bind(secs(account_id))
+    .fetch_all(&mut *tx)
+    .await
+    .map_err(failed)?;
+    let Some((_, removed_login)) = connections
+      .iter()
+      .find(|(id, _)| *id == connection_id)
+      .cloned()
+    else {
+      return Ok(UnlinkOutcome::NotFound);
+    };
+    if connections.len() <= 1 {
+      return Ok(UnlinkOutcome::LastConnection);
+    }
+    sqlx::query("DELETE FROM user_connections WHERE id = $1 AND user_id = $2")
+      .bind(connection_id)
+      .bind(secs(account_id))
+      .execute(&mut *tx)
+      .await
+      .map_err(failed)?;
+    let remaining: Vec<String> = connections
+      .into_iter()
+      .filter(|(id, _)| *id != connection_id)
+      .map(|(_, login)| login)
+      .collect();
+    // keep the display name on a remaining connection
+    if user_login == removed_login || !remaining.iter().any(|login| login == &user_login) {
+      sqlx::query("UPDATE users SET login = $1 WHERE id = $2")
+        .bind(&remaining[0])
+        .bind(secs(account_id))
+        .execute(&mut *tx)
+        .await
+        .map_err(failed)?;
+    }
+    tx.commit().await.map_err(failed)?;
+    match self.load_account(account_id).await? {
+      Some(account) => Ok(UnlinkOutcome::Done(account)),
+      None => Ok(UnlinkOutcome::NotFound),
+    }
+  }
+
+  /// Soft-deletes the account and physically removes every connection, so no
+  /// provider can log back into it.
+  pub async fn soft_delete_account(&self, account_id: u64) -> Result<DeleteOutcome> {
+    let mut tx = self.pool.begin().await.map_err(failed)?;
+    let changed = sqlx::query(
+      "UPDATE users SET deleted_at = $2 WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(secs(account_id))
+    .bind(now_secs())
+    .execute(&mut *tx)
+    .await
+    .map_err(failed)?
+    .rows_affected();
+    if changed == 0 {
+      return Ok(DeleteOutcome::NotFound);
+    }
+    sqlx::query("DELETE FROM user_connections WHERE user_id = $1")
+      .bind(secs(account_id))
+      .execute(&mut *tx)
+      .await
+      .map_err(failed)?;
+    tx.commit().await.map_err(failed)?;
+    Ok(DeleteOutcome::Deleted)
+  }
+
+  /// The GitHub id linked to an active account, if it has a GitHub connection.
+  pub async fn github_id_of_account(&self, account_id: u64) -> Result<Option<u64>> {
+    let id: Option<String> = sqlx::query_scalar(
+      "SELECT c.provider_id FROM user_connections c \
+       JOIN users u ON u.id = c.user_id \
+       WHERE u.id = $1 AND u.deleted_at IS NULL AND c.provider = 'github' LIMIT 1",
+    )
+    .bind(secs(account_id))
+    .fetch_optional(&self.pool)
+    .await
+    .map_err(failed)?;
+    Ok(id.and_then(|id| id.trim().parse::<u64>().ok()))
   }
 
   /* ---------------------------------------------------------------- *
@@ -549,11 +828,59 @@ impl Db {
   }
 }
 
-/// The login binds verified e-mail addresses to an admin entry.
+/// The login binds verified e-mail addresses to an admin entry, and player
+/// accounts/connections live in the same database.
 impl Accounts for Db {
   fn bind_emails(&self, id: u64, login: String, emails: Vec<String>) -> Answer<bool> {
     let db = self.clone();
     Box::pin(async move { db.bind_email(&emails, id, &login).await })
+  }
+
+  fn accounts_enabled(&self) -> bool {
+    true
+  }
+
+  fn login_account(
+    &self,
+    provider: Provider,
+    provider_id: String,
+    login: String,
+  ) -> Answer<LoginAccount> {
+    let db = self.clone();
+    Box::pin(async move {
+      db.find_or_create_account(provider, &provider_id, &login).await
+    })
+  }
+
+  fn link_connection(
+    &self,
+    account_id: u64,
+    provider: Provider,
+    provider_id: String,
+    login: String,
+  ) -> Answer<LinkOutcome> {
+    let db = self.clone();
+    Box::pin(async move {
+      db.link_account_connection(account_id, provider, &provider_id, &login)
+        .await
+    })
+  }
+
+  fn account(&self, account_id: u64) -> Answer<Option<AccountView>> {
+    let db = self.clone();
+    Box::pin(async move { db.load_account(account_id).await })
+  }
+
+  fn unlink_connection(&self, account_id: u64, connection_id: i64) -> Answer<UnlinkOutcome> {
+    let db = self.clone();
+    Box::pin(async move {
+      db.remove_account_connection(account_id, connection_id).await
+    })
+  }
+
+  fn delete_account(&self, account_id: u64) -> Answer<DeleteOutcome> {
+    let db = self.clone();
+    Box::pin(async move { db.soft_delete_account(account_id).await })
   }
 }
 
@@ -591,6 +918,21 @@ fn id_text(id: u64) -> String {
 /// Text column back to a number; `0` for anything unexpected ("command line").
 fn text_id(value: &str) -> u64 {
   value.trim().parse().unwrap_or(0)
+}
+
+/// One connection row as the account API wants it.
+fn connection_view(row: ConnectionColumns) -> ConnectionView {
+  let (id, provider, provider_id, login, created_at) = row;
+  ConnectionView {
+    id,
+    provider: match provider.as_str() {
+      "github" => Provider::GitHub,
+      _ => Provider::Lichess,
+    },
+    provider_id,
+    login,
+    created_at: unsecs(created_at),
+  }
 }
 
 /// The column tuple of a key as the pages want it.
@@ -874,5 +1216,116 @@ mod tests {
     let body = db.measurement_body(id).await.expect("body").expect("stored");
     assert!(body.contains("Testperson"), "{body}");
     assert!(db.measurement_body(id + 1).await.expect("miss").is_none());
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn accounts_link_unlink_and_soft_delete(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let account = db
+      .find_or_create_account(Provider::GitHub, "7", "chef")
+      .await
+      .expect("account");
+    assert_eq!(account.login, "chef");
+    // the same provider identity logs into the same account
+    let again = db
+      .find_or_create_account(Provider::GitHub, "7", "chef")
+      .await
+      .expect("again");
+    assert_eq!(again.id, account.id);
+    assert_eq!(db.github_id_of_account(account.id).await.expect("github id"), Some(7));
+
+    assert_eq!(
+      db.link_account_connection(account.id, Provider::Lichess, "li1", "LiChef")
+        .await
+        .expect("link"),
+      LinkOutcome::Linked
+    );
+    assert_eq!(
+      db.link_account_connection(account.id, Provider::Lichess, "li1", "LiChef")
+        .await
+        .expect("already"),
+      LinkOutcome::AlreadyLinkedHere
+    );
+    // another provider account on the same account is refused
+    assert_eq!(
+      db.link_account_connection(account.id, Provider::GitHub, "8", "other")
+        .await
+        .expect("same provider"),
+      LinkOutcome::ProviderInUse
+    );
+
+    let other = db
+      .find_or_create_account(Provider::Lichess, "li2", "Other")
+      .await
+      .expect("other");
+    assert_eq!(
+      db.link_account_connection(other.id, Provider::GitHub, "7", "chef")
+        .await
+        .expect("identity taken"),
+      LinkOutcome::LinkedToOtherAccount
+    );
+
+    let loaded = db.load_account(account.id).await.expect("load").expect("active");
+    assert_eq!(loaded.connections.len(), 2);
+    let github = loaded
+      .connections
+      .iter()
+      .find(|connection| connection.provider == Provider::GitHub)
+      .expect("github connection")
+      .id;
+    let lichess = loaded
+      .connections
+      .iter()
+      .find(|connection| connection.provider == Provider::Lichess)
+      .expect("lichess connection")
+      .id;
+    match db
+      .remove_account_connection(account.id, github)
+      .await
+      .expect("unlink")
+    {
+      UnlinkOutcome::Done(remaining) => {
+        assert_eq!(remaining.connections.len(), 1);
+        assert_eq!(remaining.login, "LiChef");
+      }
+      other => panic!("unexpected unlink result: {other:?}"),
+    }
+    assert_eq!(
+      db.remove_account_connection(account.id, lichess)
+        .await
+        .expect("last"),
+      UnlinkOutcome::LastConnection
+    );
+
+    // deleting soft-deletes the user, removes connections and frees the login
+    assert_eq!(
+      db.soft_delete_account(account.id).await.expect("delete"),
+      DeleteOutcome::Deleted
+    );
+    assert!(db.load_account(account.id).await.expect("load").is_none());
+    assert_eq!(
+      db.github_id_of_account(account.id).await.expect("gone"),
+      None
+    );
+    let revived = db
+      .find_or_create_account(Provider::Lichess, "li1", "LiChef")
+      .await
+      .expect("new account");
+    assert_ne!(revived.id, account.id);
+    let deleted_at: Option<i64> =
+      sqlx::query_scalar("SELECT deleted_at FROM users WHERE id = $1")
+        .bind(secs(account.id))
+        .fetch_one(&db.pool)
+        .await
+        .expect("deleted_at");
+    assert!(deleted_at.is_some_and(|value| value > 0));
+    // connections of the deleted account are gone
+    let connections: i64 =
+      sqlx::query_scalar("SELECT count(*) FROM user_connections WHERE user_id = $1")
+        .bind(secs(account.id))
+        .fetch_one(&db.pool)
+        .await
+        .expect("count");
+    assert_eq!(connections, 0);
   }
 }

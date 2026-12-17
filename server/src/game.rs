@@ -86,6 +86,14 @@ pub struct Colors {
   pub b: &'static str,
 }
 
+/// Display names of the two colours (`None` for a guest). A rematch swaps the
+/// seats, so the colours keep their names.
+#[derive(Clone, Debug, Serialize)]
+pub struct Players {
+  pub w: Option<String>,
+  pub b: Option<String>,
+}
+
 /// What a subject got when it asked for a seat: a seat of this game, or none
 /// (spectator — both seats belong to somebody else).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -132,6 +140,7 @@ pub struct State {
   pub rematch: Rematch,
   pub barrier: Option<Barrier>,
   pub colors: Colors,
+  pub players: Players,
 }
 
 pub struct Inner {
@@ -154,6 +163,9 @@ pub struct Inner {
   /// The subject (`Session::sub`) that owns each seat, independent of the
   /// colour it plays; a rematch keeps it.
   subs: [Option<String>; 2],
+  /// Login name for display per seat (`None` for guests); a rematch swaps it
+  /// with the seat, so the colour keeps its player's name.
+  names: [Option<String>; 2],
   /// Connection id currently holding the seat, if any.
   seats: [Option<u64>; 2],
   /// A seat counts as taken once somebody connected for it, even if that socket
@@ -236,6 +248,7 @@ impl Game {
         barrier: None,
         swapped: false,
         subs: [None, None],
+        names: [None, None],
         seats: [None, None],
         joined: [false, false],
       }),
@@ -273,7 +286,18 @@ impl Game {
   /// * a taken seat is skipped, so the second person gets the other seat
   ///   (queue pairing, the creator of a room).
   pub fn claim_seat(&self, preferred: Option<Seat>, sub: &str) -> Claim {
-    self.claim(preferred, sub, true)
+    self.claim(preferred, sub, None, true)
+  }
+
+  /// Like [`Game::claim_seat`], with the display name of a logged-in player
+  /// (the matchmaker passes the session login; guests pass `None`).
+  pub fn claim_seat_named(
+    &self,
+    preferred: Option<Seat>,
+    sub: &str,
+    name: Option<&str>,
+  ) -> Claim {
+    self.claim(preferred, sub, name, true)
   }
 
   /// Like [`Game::claim_seat`], but a taken seat is not replaced by the other
@@ -281,14 +305,37 @@ impl Game {
   /// `preferred` is `None` and the subject holds nothing) the answer is
   /// "spectator". This is what makes an invite link useless for a second sub.
   pub fn claim_seat_strict(&self, preferred: Option<Seat>, sub: &str) -> Claim {
-    self.claim(preferred, sub, false)
+    self.claim(preferred, sub, None, false)
   }
 
-  fn claim(&self, preferred: Option<Seat>, sub: &str, fallback: bool) -> Claim {
+  pub fn claim_seat_strict_named(
+    &self,
+    preferred: Option<Seat>,
+    sub: &str,
+    name: Option<&str>,
+  ) -> Claim {
+    self.claim(preferred, sub, name, false)
+  }
+
+  fn claim(
+    &self,
+    preferred: Option<Seat>,
+    sub: &str,
+    name: Option<&str>,
+    fallback: bool,
+  ) -> Claim {
     let wanted = preferred_index(preferred);
+    let clean_name = name
+      .map(str::trim)
+      .filter(|name| !name.is_empty())
+      .map(str::to_string);
     let mut inner = self.lock();
     let held = inner.seat_of(sub);
     if let Some(index) = held {
+      // a login token can arrive after a guest join; keep the name current
+      if let Some(name) = clean_name.as_ref() {
+        inner.names[index] = Some(name.clone());
+      }
       if !self.allow_self_play {
         return Claim::Seat(index_seat(index));
       }
@@ -308,6 +355,7 @@ impl Game {
         continue; // somebody else holds it
       }
       inner.subs[index] = Some(sub.to_string());
+      inner.names[index] = clean_name.clone();
       return Claim::Seat(index_seat(index));
     }
     // both seats are taken: the subject watches (or keeps the seat it had)
@@ -497,6 +545,17 @@ impl Inner {
       colors: Colors {
         w: if self.swapped { "b" } else { "w" },
         b: if self.swapped { "w" } else { "b" },
+      },
+      players: if self.swapped {
+        Players {
+          w: self.names[1].clone(),
+          b: self.names[0].clone(),
+        }
+      } else {
+        Players {
+          w: self.names[0].clone(),
+          b: self.names[1].clone(),
+        }
       },
     }
   }
@@ -871,6 +930,45 @@ mod tests {
     assert_eq!(state.status, Status::Playing);
     assert_eq!(state.turn, "w");
     assert_eq!(state.clock.w, CLOCK_MS);
+  }
+
+  #[test]
+  fn login_names_stay_with_their_colour_through_a_rematch() {
+    let game = Game::with_self_play("test".to_string(), false);
+    assert_eq!(
+      game
+        .claim_seat_named(Some(Seat::W), "li:alice", Some("Alice"))
+        .seat(),
+      Some(Seat::W)
+    );
+    assert_eq!(
+      game
+        .claim_seat_named(Some(Seat::B), "gh:7", Some("  Bob  "))
+        .seat(),
+      Some(Seat::B)
+    );
+    let state = game.state();
+    assert_eq!(state.players.w.as_deref(), Some("Alice"));
+    assert_eq!(state.players.b.as_deref(), Some("Bob"));
+
+    // a guest has no login name; a later login on the same seat updates it
+    let guest = Game::with_self_play("guest".to_string(), false);
+    assert_eq!(guest.claim_seat(Some(Seat::W), "g:abc").seat(), Some(Seat::W));
+    assert_eq!(guest.state().players.w, None);
+    assert_eq!(
+      guest
+        .claim_seat_named(Some(Seat::W), "g:abc", Some("Alice"))
+        .seat(),
+      Some(Seat::W)
+    );
+    assert_eq!(guest.state().players.w.as_deref(), Some("Alice"));
+
+    // a rematch swaps the seats (colours) and the names move with them
+    game.lock().swapped = true;
+    let state = game.state();
+    assert_eq!(state.colors.w, "b");
+    assert_eq!(state.players.w.as_deref(), Some("Bob"));
+    assert_eq!(state.players.b.as_deref(), Some("Alice"));
   }
 
   #[test]

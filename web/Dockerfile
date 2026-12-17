@@ -15,7 +15,7 @@ WORKDIR /src
 COPY package.json package-lock.json ./
 RUN npm ci
 
-COPY tsconfig.json vite.config.ts index.html prototype.html ./
+COPY tsconfig.json vite.config.ts index.html prototype.html account.html ./
 COPY public ./public
 COPY src ./src
 COPY scripts ./scripts

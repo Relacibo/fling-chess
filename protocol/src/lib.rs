@@ -6,7 +6,8 @@
 //! replayed as another kind:
 //!
 //! * [`Session`] — who a browser is. Guests (`k: "guest"`) get one from
-//!   `POST /api/guest`, logged-in people (`k: "user"`) from the GitHub login.
+//!   `POST /api/guest`, logged-in people (`k: "user"`) from the GitHub or
+//!   Lichess login.
 //!   Rights never live in the token: the game server maps the `sub` to a seat,
 //!   the admin backend checks the GitHub id behind `sub`.
 //! * [`Invite`] — permission for one thing: uploading measurements
@@ -140,7 +141,8 @@ pub fn verify_typed<T: serde::de::DeserializeOwned>(secret: &[u8], value: &str) 
 /// `login`; everything about *rights* hangs off `sub`.
 ///
 /// * guest: `sub = "g:" + 22 base64url chars`, no `login`, 90 days;
-/// * user: `sub = "gh:<numeric GitHub id>"`, `login` for display, 7 days.
+/// * user: `sub = "gh:<numeric GitHub id>"` or `"li:<Lichess id>"`, `login`
+///   for display, 7 days.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Session {
   /// Kind: `"guest"` or `"user"`.
@@ -167,9 +169,37 @@ pub const GUEST_TTL_SECS: u64 = 90 * 24 * 60 * 60;
 /// A login session lasts a week, like the cookie did.
 pub const USER_TTL_SECS: u64 = 7 * 24 * 60 * 60;
 
-/// Prefix of both subject forms, also what the parsers below check.
+/// Prefix of the subject forms, also what the parsers below check.
 const GUEST_PREFIX: &str = "g:";
-const USER_PREFIX: &str = "gh:";
+const GITHUB_PREFIX: &str = "gh:";
+const LICHESS_PREFIX: &str = "li:";
+const ACCOUNT_PREFIX: &str = "u:";
+
+/// Provider behind a `user` session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provider {
+  GitHub,
+  Lichess,
+}
+
+impl Provider {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Provider::GitHub => "github",
+      Provider::Lichess => "lichess",
+    }
+  }
+}
+
+/// Lichess ids are short ASCII names; keep them boring because the `sub`
+/// ends up in tokens, logs and in-memory maps.
+pub fn valid_lichess_id(id: &str) -> bool {
+  !id.is_empty()
+    && id.len() <= 40
+    && id
+      .chars()
+      .all(|character| character.is_ascii_alphanumeric() || matches!(character, '_' | '-'))
+}
 
 /// Random guest subject: `g:` plus 22 base64url chars (16 random bytes).
 ///
@@ -195,7 +225,29 @@ pub fn new_guest_session() -> Result<Session, getrandom::Error> {
 pub fn user_session(github_id: u64, login: &str) -> Session {
   Session {
     k: USER_KIND.to_string(),
-    sub: format!("{USER_PREFIX}{github_id}"),
+    sub: format!("{GITHUB_PREFIX}{github_id}"),
+    login: Some(login.to_string()),
+    e: now_secs() + USER_TTL_SECS,
+  }
+}
+
+/// The session of a finished Lichess login (`id` is the stable Lichess user
+/// id, `login` the username shown in the UI).
+pub fn lichess_session(id: &str, login: &str) -> Session {
+  Session {
+    k: USER_KIND.to_string(),
+    sub: format!("{LICHESS_PREFIX}{id}"),
+    login: Some(login.to_string()),
+    e: now_secs() + USER_TTL_SECS,
+  }
+}
+
+/// The session of a persistent player account: one account id survives linking
+/// and unlinking providers, so seats and the account area see the same `sub`.
+pub fn account_session(account_id: u64, login: &str) -> Session {
+  Session {
+    k: USER_KIND.to_string(),
+    sub: format!("{ACCOUNT_PREFIX}{account_id}"),
     login: Some(login.to_string()),
     e: now_secs() + USER_TTL_SECS,
   }
@@ -220,12 +272,46 @@ impl Session {
     self.k == GUEST_KIND
   }
 
-  /// The numeric GitHub id behind a login session; `None` for every guest.
+  /// The numeric GitHub id behind a login session; `None` for every guest and
+  /// for a Lichess login.
   pub fn github_id(&self) -> Option<u64> {
     if self.k != USER_KIND {
       return None;
     }
-    self.sub.strip_prefix(USER_PREFIX)?.parse().ok()
+    self.sub.strip_prefix(GITHUB_PREFIX)?.parse().ok()
+  }
+
+  /// The Lichess user id behind a login session; `None` for every other
+  /// session.
+  pub fn lichess_id(&self) -> Option<&str> {
+    if self.k != USER_KIND {
+      return None;
+    }
+    self
+      .sub
+      .strip_prefix(LICHESS_PREFIX)
+      .filter(|id| valid_lichess_id(id))
+  }
+
+  /// The persistent account id behind a user session (`u:<id>`); `None` for
+  /// guests and for the legacy provider sessions (`gh:`/`li:`).
+  pub fn account_id(&self) -> Option<u64> {
+    if self.k != USER_KIND {
+      return None;
+    }
+    let id = self.sub.strip_prefix(ACCOUNT_PREFIX)?.parse::<u64>().ok()?;
+    (id > 0).then_some(id)
+  }
+
+  /// Which login produced this session; `None` for guests and accounts.
+  pub fn provider(&self) -> Option<Provider> {
+    if self.github_id().is_some() {
+      Some(Provider::GitHub)
+    } else if self.lichess_id().is_some() {
+      Some(Provider::Lichess)
+    } else {
+      None
+    }
   }
 
   /// Name for a UI: the GitHub login, or the subject for a guest.
@@ -247,7 +333,11 @@ pub fn verify_session(secret: &[u8], value: &str) -> Option<Session> {
   }
   let sub_ok = match session.k.as_str() {
     GUEST_KIND => session.sub.starts_with(GUEST_PREFIX) && session.sub.len() > GUEST_PREFIX.len(),
-    USER_KIND => session.github_id().is_some(),
+    USER_KIND => {
+      session.github_id().is_some()
+        || session.lichess_id().is_some()
+        || session.account_id().is_some()
+    }
     _ => false,
   };
   if !sub_ok {
@@ -470,8 +560,38 @@ mod tests {
     assert_eq!(parsed.sub, "gh:4711");
     assert_eq!(parsed.login.as_deref(), Some("octocat"));
     assert_eq!(parsed.github_id(), Some(4711));
+    assert_eq!(parsed.lichess_id(), None);
+    assert_eq!(parsed.provider(), Some(Provider::GitHub));
     assert!(!parsed.is_guest());
     assert_eq!(parsed.display_name(), "octocat");
+  }
+
+  #[test]
+  fn lichess_session_roundtrip() {
+    let value = sign_session(SECRET, &lichess_session("player_1", "Player One"));
+    let parsed = verify_session(SECRET, &value).expect("valid session");
+    assert_eq!(parsed.k, USER_KIND);
+    assert_eq!(parsed.sub, "li:player_1");
+    assert_eq!(parsed.login.as_deref(), Some("Player One"));
+    assert_eq!(parsed.github_id(), None);
+    assert_eq!(parsed.lichess_id(), Some("player_1"));
+    assert_eq!(parsed.provider(), Some(Provider::Lichess));
+    assert!(!parsed.is_guest());
+    assert_eq!(parsed.display_name(), "Player One");
+  }
+
+  #[test]
+  fn account_session_roundtrip() {
+    let value = sign_session(SECRET, &account_session(42, "Player One"));
+    let parsed = verify_session(SECRET, &value).expect("valid session");
+    assert_eq!(parsed.k, USER_KIND);
+    assert_eq!(parsed.sub, "u:42");
+    assert_eq!(parsed.login.as_deref(), Some("Player One"));
+    assert_eq!(parsed.account_id(), Some(42));
+    assert_eq!(parsed.github_id(), None);
+    assert_eq!(parsed.lichess_id(), None);
+    assert_eq!(parsed.provider(), None);
+    assert_eq!(parsed.display_name(), "Player One");
   }
 
   #[test]
@@ -526,6 +646,22 @@ mod tests {
     for broken in [
       Session {
         sub: "gh:chef".to_string(),
+        ..user()
+      },
+      Session {
+        sub: "li:".to_string(),
+        ..user()
+      },
+      Session {
+        sub: "li:mit leerzeichen".to_string(),
+        ..user()
+      },
+      Session {
+        sub: "u:0".to_string(),
+        ..user()
+      },
+      Session {
+        sub: "u:abc".to_string(),
         ..user()
       },
       Session {
@@ -587,6 +723,10 @@ mod tests {
     let user = user_session(7, "chef");
     assert!(user.e >= now_secs() + USER_TTL_SECS - 5);
     assert!(user.e <= now_secs() + USER_TTL_SECS + 5);
+
+    let lichess = lichess_session("player_1", "Player One");
+    assert!(lichess.e >= now_secs() + USER_TTL_SECS - 5);
+    assert!(lichess.e <= now_secs() + USER_TTL_SECS + 5);
   }
 
   #[test]

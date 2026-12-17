@@ -83,8 +83,14 @@ fn bearer_session(secrets: &Keys, headers: &HeaderMap) -> Option<fling_protocol:
     .and_then(|token| verify_session(secrets.session(), token))
 }
 
-fn bearer_sub(secrets: &Keys, headers: &HeaderMap) -> Option<String> {
-  bearer_session(secrets, headers).map(|session| session.sub)
+/// The display name of a session for a seat: the login of a real user, none
+/// for guests.
+fn session_player_name(session: &fling_protocol::Session) -> Option<&str> {
+  if session.is_guest() {
+    None
+  } else {
+    session.login.as_deref()
+  }
 }
 
 #[derive(Clone)]
@@ -187,15 +193,21 @@ async fn create_game(State(app): State<App>, headers: HeaderMap) -> Response {
   if !internal_request(&app.secrets, &headers) {
     return api_error(StatusCode::FORBIDDEN, NOT_INTERNAL);
   }
-  let creator = bearer_sub(&app.secrets, &headers);
+  let creator = bearer_session(&app.secrets, &headers);
   let (id, seat) = loop {
     let candidate = new_game_id();
     let mut games = app.games.lock().unwrap();
     if !games.contains_key(&candidate) {
       let game = Arc::new(Game::new(candidate.clone()));
-      let seat = creator
-        .as_deref()
-        .and_then(|sub| game.claim_seat(Some(Seat::W), sub).seat());
+      let seat = creator.as_ref().and_then(|session| {
+        game
+          .claim_seat_named(
+            Some(Seat::W),
+            &session.sub,
+            session_player_name(session),
+          )
+          .seat()
+      });
       games.insert(candidate.clone(), game);
       break (candidate, seat);
     }
@@ -209,6 +221,9 @@ struct SeatClaim {
   seat: Option<WireSeat>,
   /// `Session::sub` of the player the matchmaker is seating.
   sub: String,
+  /// Login of a signed-in player for the clocks; absent for guests.
+  #[serde(default)]
+  name: Option<String>,
   /// Only the named seat, never the other one: a seat invitation names a seat,
   /// and a taken seat means watching. Without `seat` this is "the seat this
   /// subject already holds, or none".
@@ -223,6 +238,19 @@ fn sub_is_plausible(sub: &str) -> bool {
     && sub
       .chars()
       .all(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.'))
+}
+
+/// Login names are short display text: trim, drop control characters and
+/// refuse anything longer than a GitHub login plus a little room.
+fn clean_player_name(name: Option<&str>) -> Option<String> {
+  let name = name?.trim();
+  if name.is_empty()
+    || name.chars().count() > 64
+    || name.chars().any(|character| character.is_control())
+  {
+    return None;
+  }
+  Some(name.to_string())
 }
 
 /// `POST /api/games/:id/seats` → `{"seat": "w"|"b"|null, "player": bool}`.
@@ -249,10 +277,11 @@ async fn claim_seat(
     WireSeat::W => Seat::W,
     WireSeat::B => Seat::B,
   });
+  let name = clean_player_name(body.name.as_deref());
   let claim = if body.exact {
-    game.claim_seat_strict(preferred, &body.sub)
+    game.claim_seat_strict_named(preferred, &body.sub, name.as_deref())
   } else {
-    game.claim_seat(preferred, &body.sub)
+    game.claim_seat_named(preferred, &body.sub, name.as_deref())
   };
   let seat = claim.seat();
   Json(json!({
@@ -1112,6 +1141,7 @@ mod tests {
     Json(SeatClaim {
       seat,
       sub: sub.to_string(),
+      name: None,
       exact: false,
     })
   }
@@ -1146,6 +1176,46 @@ mod tests {
     let id = body["id"].as_str().expect("game id").to_string();
     let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
     assert_eq!(game.seat_of("gh:4711"), Some(Seat::W));
+  }
+
+  #[tokio::test]
+  async fn the_seat_endpoint_carries_the_login_name_to_the_state() {
+    let app = test_app();
+    let created = json_body(create_game(State(app.clone()), internal(&app)).await).await;
+    let id = created["id"].as_str().expect("game id").to_string();
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id.clone()),
+      internal(&app),
+      Json(SeatClaim {
+        seat: Some(WireSeat::W),
+        sub: "li:alice".to_string(),
+        name: Some("Alice".to_string()),
+        exact: false,
+      }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
+    let state = game.state();
+    assert_eq!(state.players.w.as_deref(), Some("Alice"));
+    assert_eq!(state.players.b, None);
+    // control characters and overly long names are ignored
+    let response = claim_seat(
+      State(app.clone()),
+      UrlPath(id.clone()),
+      internal(&app),
+      Json(SeatClaim {
+        seat: Some(WireSeat::B),
+        sub: "gh:7".to_string(),
+        name: Some("bad\nname".to_string()),
+        exact: false,
+      }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let game = app.games.lock().unwrap().get(&id).cloned().expect("game");
+    assert_eq!(game.state().players.b, None);
   }
 
   #[tokio::test]
@@ -1248,6 +1318,7 @@ mod tests {
             Json(SeatClaim {
               seat,
               sub,
+              name: None,
               exact,
             }),
           )

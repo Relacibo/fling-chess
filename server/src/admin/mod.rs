@@ -147,6 +147,21 @@ impl Admin {
     }
   }
 
+  /// The GitHub id linked to an account, for the admin rights check. `None`
+  /// without a database or when the account has no GitHub connection.
+  async fn github_id_for_account(&self, account_id: u64) -> Option<u64> {
+    let Some(db) = self.db.as_ref() else {
+      return None;
+    };
+    match db.github_id_of_account(account_id).await {
+      Ok(id) => id,
+      Err(error) => {
+        tracing::warn!("cannot read the GitHub connection of account {account_id}: {error}");
+        None
+      }
+    }
+  }
+
   /// GitHub id -> login of the stored entries, for the "wer war das" columns.
   pub async fn login_map(&self) -> HashMap<u64, String> {
     let Some(db) = self.db.as_ref() else {
@@ -284,18 +299,29 @@ async fn guard(State(admin): State<Admin>, request: Request, next: Next) -> Resp
 /// admin rights: 403. The session is put into the request extensions, so the
 /// handlers can show who is logged in.
 pub async fn require_admin(State(admin): State<Admin>, mut request: Request, next: Next) -> Response {
-  let Some(session) = admin.auth.session(request.headers()) else {
+  let Some(mut session) = admin.auth.session(request.headers()) else {
     let target = auth::login_url(request.uri().path());
     return Redirect::to(&target).into_response();
   };
-  // Rights hang off the GitHub id behind `sub`: a guest session (`g:…`) has
-  // none and therefore never reaches an admin page.
-  let Some(github_id) = session.github_id() else {
+  // Rights hang off the GitHub id behind the session: legacy sessions carry
+  // it directly (`gh:<id>`), account sessions (`u:<id>`) resolve their linked
+  // GitHub connection on every request, so unlinking it revokes admin access
+  // immediately. Guests and Lichess-only accounts have no GitHub id.
+  let github_id = if let Some(id) = session.github_id() {
+    Some(id)
+  } else if let Some(account_id) = session.account_id() {
+    admin.github_id_for_account(account_id).await
+  } else {
+    None
+  };
+  let Some(github_id) = github_id else {
     return forbidden(&session);
   };
   if !admin.is_admin(github_id).await {
     return forbidden(&session);
   }
+  // Handlers record `created_by` and own API keys by `session.github_id()`.
+  session.sub = format!("gh:{github_id}");
   request.extensions_mut().insert(session);
   next.run(request).await
 }
@@ -541,6 +567,64 @@ mod tests {
     )
     .await;
     assert_eq!(code, StatusCode::OK);
+  }
+
+  #[sqlx::test(migrations = "./migrations")]
+  async fn an_account_session_resolves_its_linked_github_id(pool: PgPool) {
+    let db = Db::from_pool(pool);
+    let account = db
+      .find_or_create_account(fling_protocol::Provider::GitHub, "7", "chef")
+      .await
+      .expect("account");
+    let admin = admin_with(&db, vec![]);
+    db.add_admin(entry(7)).await.expect("admin entry");
+    let session = fling_protocol::account_session(account.id, &account.login);
+    let value = admin.auth.signed_session(&session).expect("signed");
+    let cookie = format!("{}={value}", auth::SESSION_COOKIE);
+    let (code, _) = status(
+      router(admin.clone()),
+      HttpRequest::builder()
+        .uri("/admin/invites")
+        .header(COOKIE, cookie.clone())
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+
+    // unlinking the GitHub connection revokes admin access immediately
+    db.link_account_connection(
+      account.id,
+      fling_protocol::Provider::Lichess,
+      "li1",
+      "LiChef",
+    )
+    .await
+    .expect("link");
+    let connections = db
+      .load_account(account.id)
+      .await
+      .expect("load")
+      .expect("active")
+      .connections;
+    let github = connections
+      .iter()
+      .find(|connection| connection.provider == fling_protocol::Provider::GitHub)
+      .expect("github connection")
+      .id;
+    db.remove_account_connection(account.id, github)
+      .await
+      .expect("unlink");
+    let (code, _) = status(
+      router(admin),
+      HttpRequest::builder()
+        .uri("/admin/invites")
+        .header(COOKIE, cookie)
+        .body(Body::empty())
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(code, StatusCode::FORBIDDEN);
   }
 
   #[sqlx::test(migrations = "./migrations")]

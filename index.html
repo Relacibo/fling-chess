@@ -53,6 +53,15 @@
           Pieces are flung, the server does the physics. Two ways into a game:
           send a link to someone (you play White) or look for a random opponent.
         </p>
+        <div class="account-row" id="accountRow" hidden>
+          <span class="account-who" id="accountWho">Playing as guest</span>
+          <span class="account-actions">
+            <a class="account-login" id="loginGithub" href="/auth/github/login?next=%2F" hidden>Sign in with GitHub</a>
+            <a class="account-login" id="loginLichess" href="/auth/lichess/login?next=%2F" hidden>Sign in with Lichess</a>
+            <a class="account-login" id="accountLink" href="/account.html" hidden>Account</a>
+            <button type="button" id="logout" hidden>Sign out</button>
+          </span>
+        </div>
         <div class="lobby-modes">
           <button type="button" id="newGame">Invite a friend</button>
           <button type="button" id="quickGame">Random opponent</button>

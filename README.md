@@ -455,11 +455,12 @@ ein Formular erzeugt den Link, ein Button widerruft ihn.
 
 ## Login und Admin-Backend
 
-Der GitHub-Login (`/auth/...`) ist für alle da und sagt nur, **wer** jemand ist;
-das Admin-Backend (`/admin/...`) prüft zusätzlich die Rechte. Beides liefert
-**der Spielserver selbst** aus (gleiche Origin wie die API, deshalb ohne CORS).
-Kein Build-Schritt; Admins, Einladungen und Messungen liegen in PostgreSQL,
-das Schema bringt der Server als Migration mit.
+Der Login über **GitHub** oder **Lichess** (`/auth/...`) ist für alle Spieler
+da und sagt nur, **wer** jemand ist; das Admin-Backend (`/admin/...`) prüft
+zusätzlich die Rechte und akzeptiert nur GitHub-Konten. Beides liefert **der
+Spielserver selbst** aus (gleiche Origin wie die API, deshalb ohne CORS). Kein
+Build-Schritt; Admins, Einladungen und Messungen liegen in PostgreSQL, das
+Schema bringt der Server als Migration mit.
 
 ### OAuth-App anlegen
 
@@ -474,22 +475,34 @@ Die Callback-URL ist genau `PUBLIC_BASE_URL` + `/auth/github/callback`. Client-I
 und Client-Secret kommen in die Umgebung. Der GitHub-Access-Token wird nur für
 zwei Anfragen (`/user`, `/user/emails`) benutzt und nicht gespeichert.
 
+**Lichess** braucht keine registrierte App: Lichess unterstützt öffentliche
+Clients mit Authorization Code Flow und PKCE (`S256`), es gibt also kein
+Client-Secret. `LICHESS_CLIENT_ID` ist ein beliebiger eindeutiger Name dieser
+Installation; `fling-chess.rcbnet.work` reicht (die volle URL geht auch). Die
+Redirect-URI in der OAuth-Anfrage ist `PUBLIC_BASE_URL` +
+`/auth/lichess/callback`. Der Lichess-Token wird nur für `/api/account` benutzt
+und nicht gespeichert.
+
 ### Umgebungsvariablen
 
 | Variable | Bedeutung |
 | --- | --- |
 | `GITHUB_CLIENT_ID` | Client-ID der OAuth-App |
 | `GITHUB_CLIENT_SECRET` | Client-Secret der OAuth-App |
+| `LICHESS_CLIENT_ID` | Öffentliche Client-ID für Lichess OAuth (kein Secret), z. B. `fling-chess.rcbnet.work` (die volle URL geht auch). Fehlt sie, ist nur der Lichess-Button aus |
 | `SESSION_SECRET` | Basis der Schlüssel für Session-Cookie (`fc_session`), OAuth-State und den internen Header. **Pflicht** außerhalb lokaler Entwicklung |
-| `PUBLIC_BASE_URL` | Öffentliche Basis, z. B. `https://fling-chess.rcbnet.work`; bestimmt Callback-URL, Herkunftsprüfung und ob die Dev-Fallbacks erlaubt sind. Ohne Wert `http://localhost:$PORT` |
+| `PUBLIC_BASE_URL` | Öffentliche Basis, z. B. `https://fling-chess.rcbnet.work`; bestimmt Callback-URLs, Herkunftsprüfung und ob die Dev-Fallbacks erlaubt sind. Ohne Wert `http://localhost:$PORT` |
 | `ADMIN_GITHUB_IDS` | Kommagetrennte numerische GitHub-IDs der Bootstrap-Admins; in der Oberfläche nicht entfernbar (stehen nur in der Umgebung, nicht in der Datenbank) |
-| `DATABASE_URL` | PostgreSQL-Verbindung, z. B. `postgres://fling:…@postgres:5432/fling`. Migrationen laufen beim Start. Fehlt sie, antworten alle `/admin`-Routen und `POST /api/measurements` mit **503 „storage not configured“**; Spiel und Login laufen weiter |
+| `DATABASE_URL` | PostgreSQL-Verbindung, z. B. `postgres://fling:…@postgres:5432/fling`. Migrationen laufen beim Start. Fehlt sie, antworten alle `/admin`-Routen, der Kontobereich und `POST /api/measurements` mit **503 „storage not configured“**; Spiel und Login laufen dann mit stateless Sessions (`gh:`/`li:`) weiter |
 
 Die früheren Namen `ADMIN_BASE_URL`, `ADMIN_SECRET`, `MEASURE_SECRET` und
 `TICKET_SECRET` werden nicht mehr gelesen (siehe [Deployment](#deployment)).
-Fehlt `GITHUB_CLIENT_ID` oder `GITHUB_CLIENT_SECRET`, antworten alle `/auth`- und
-`/admin`-Routen mit **503 „Anmeldung nicht eingerichtet“**; ein fehlendes
-`SESSION_SECRET` bricht außerhalb lokaler Entwicklung schon den Start ab.
+Fehlen GitHub **und** Lichess (also `GITHUB_CLIENT_ID`/`GITHUB_CLIENT_SECRET`
+und `LICHESS_CLIENT_ID`), antworten alle `/auth`- und `/admin`-Routen mit **503
+„Anmeldung nicht eingerichtet“**; ist nur einer der Provider konfiguriert, geht
+der andere Login mit derselben Meldung 503, `/auth/me` bleibt erreichbar und
+die Lobby zeigt nur den funktionierenden Button. Ein fehlendes `SESSION_SECRET`
+bricht außerhalb lokaler Entwicklung schon den Start ab.
 
 ### Ablauf des Logins
 
@@ -499,29 +512,76 @@ in einem eigenen Cookie. `GET /auth/github/callback` prüft den State gegen das
 Cookie, tauscht den Code, liest Benutzer und bestätigte E-Mails und setzt das
 Session-Cookie `fc_session` (`HttpOnly`, `SameSite=Lax`, `Path=/`, `Secure` außer
 bei `http://localhost…`, 7 Tage). Es enthält denselben Token-Typ wie das Spiel —
-`{"k":"user","sub":"gh:<id>","login":"…"}` und den Ablauf, keine
+mit Datenbank `{"k":"user","sub":"u:<Konto-ID>","login":"…"}`, ohne Datenbank
+der alte stateless Provider-Sub `gh:<id>`, dazu der Ablauf und keine
 E-Mail-Adressen; nur der Transport unterscheidet sich (Cookie statt Header bzw.
-erster WebSocket-Nachricht). `POST /auth/logout` löscht es.
+erster WebSocket-Nachricht).
+
+`GET /auth/lichess/login?next=<pfad>` funktioniert genauso, erzeugt aber einen
+PKCE-`code_verifier` (zufällig, bleibt im signierten State-Cookie) und schickt
+nur dessen `S256`-Challenge zu Lichess. Der Callback tauscht Code + Verifier
+gegen einen Token, liest `/api/account` und setzt das Session-Cookie
+(Lichess-id `li:<id>` ohne Datenbank, sonst dasselbe `u:<Konto-ID>`).
+Lichess-Konten haben keine GitHub-ID und kommen deshalb nie in den
+Admin-Bereich.
+
+`GET /auth/me` beantwortet für die Spielseite, wer im `fc_session`-Cookie
+steckt (`loggedIn`, `login`, `provider`, `sub`, `exp`, `token`), ob es einen
+Kontobereich gibt (`accounts`) und welche Provider konfiguriert sind
+(`providers`). Das Frontend nimmt `token` für Matchmaker und Websocket (der
+Cookie selbst bleibt für JavaScript unsichtbar); ohne Login spielt der Browser
+wie bisher als Gast weiter. `POST /auth/logout` löscht das Cookie.
+
+### Konto und Verbindungen (`/account.html`)
+
+Mit `DATABASE_URL` ist jeder Login ein persistentes Konto (`users`, soft
+gelöscht über `deleted_at`) mit OAuth-Verbindungen (`user_connections`): Ein
+Konto hat pro Provider (`github`/`lichess`) höchstens eine Verbindung, eine
+Provider-Identität gehört genau einem Konto. Der `sub` der Session ist die
+Konto-ID (`u:<id>`) und bleibt beim Verknüpfen/Entfernen gleich, also behalten
+Partien und Sitze dieselbe Person. Angemeldete Spieler öffnen `/account.html`
+über **Account** in der Lobby:
+
+- **Verbindung hinzufügen:** `/auth/github/link?next=/account.html` bzw.
+  `/auth/lichess/link?...` durchläuft denselben OAuth-Flow wie der Login, trägt
+  die Ziel-Konto-ID aber signiert im State-Cookie. Der Callback hängt die neue
+  Verbindung an das angemeldete Konto (nicht an ein fremdes; bereits anders
+  verknüpfte Logins werden mit `error=linked_elsewhere` abgelehnt).
+- **Verbindung entfernen:** `POST /auth/account/unlink` mit
+  `{"connection_id":…}` (JSON, CSRF-geschützt wie alle POSTs). Die letzte
+  Verbindung wird mit **409 `last_connection`** abgelehnt; danach wird die
+  Session mit dem verbleibenden Anzeigenamen neu signiert.
+- **Konto löschen:** `POST /auth/account/delete` setzt `deleted_at`, löscht alle
+  `user_connections` und löscht das Session-Cookie. Eine Anmeldung mit demselben
+  Provider legt danach ein neues Konto an. Alte Tokens werden beim nächsten
+  `/auth/me` als abgemeldet behandelt.
+- `GET /auth/account` liefert die Kontodaten mit Verbindungen und den
+  konfigurierten Providern. Konten brauchen `DATABASE_URL`; ohne Datenbank
+  spielt der Login weiter über die alten `gh:`/`li:`-Sessions, der Kontobereich
+  antwortet **503**.
 
 `next` darf nur ein Pfad auf dieser Instanz sein: genau ein führendes `/`, kein
 `//`, kein `\`, kein Schema, keine Steuerzeichen — alles andere wird `/`. Ein
 Login kann also nicht auf eine fremde Seite führen.
 
-`SameSite=Lax` statt `Strict` ist nötig, weil der Rücksprung von GitHub eine
-Navigation von einer anderen Site ist: mit `Strict` käme das State-Cookie nicht
-mit. Deshalb ist die Herkunftsprüfung bei POST (siehe Sicherheit) Pflicht.
+`SameSite=Lax` statt `Strict` ist nötig, weil der Rücksprung von GitHub/Lichess
+eine Navigation von einer anderen Site ist: mit `Strict` käme das State-Cookie
+nicht mit. Deshalb ist die Herkunftsprüfung bei POST (siehe Sicherheit) Pflicht.
 
 ### Admin-Rechte
 
 `/admin/...` verlangt eine Session **und** Admin-Rechte: ohne Session geht es zu
 `/auth/github/login?next=<aktueller Pfad>`, mit Session aber ohne Rechte auf eine
-403-Seite „Kein Zugang“. Die Rechte hängen an der `sub` der Session: Admin ist,
-wessen `sub` = `gh:<id>` mit einer ID aus `ADMIN_GITHUB_IDS` oder der Tabelle
-`admins` ist — oder wessen **bestätigte** E-Mail dort als E-Mail-Eintrag steht
-(die Adressen werden beim Login einmal abgefragt, ein passender Eintrag bekommt
-dabei die GitHub-ID; die Adresse selbst landet nie im Cookie). Eine
-**Gast-Session** (`sub = "g:…"`) hat keine GitHub-ID und kommt deshalb nie in den
-Admin-Bereich. Geprüft wird bei jeder Anfrage, Entfernen wirkt sofort.
+403-Seite „Kein Zugang“. Die Rechte hängen an der GitHub-ID: bei einem Konto
+(`u:<id>`) wird bei jeder Anfrage die verknüpfte GitHub-Verbindung aufgelöst
+(`users`/`user_connections`), bei den alten `gh:`-Sessions direkt die ID; Admin
+ist, wessen GitHub-ID in `ADMIN_GITHUB_IDS` oder der Tabelle `admins` steht —
+oder wessen **bestätigte** E-Mail dort als E-Mail-Eintrag steht (die Adressen
+werden beim Login einmal abgefragt, ein passender Eintrag bekommt dabei die
+GitHub-ID; die Adresse selbst landet nie im Cookie). Eine **Gast-Session**
+(`sub = "g:…"`) und ein Konto ohne GitHub-Verbindung haben keine GitHub-ID und
+kommen deshalb nie in den Admin-Bereich; wird die GitHub-Verbindung entfernt,
+wirkt das sofort. Geprüft wird bei jeder Anfrage, Entfernen wirkt sofort.
 
 ### Erster Login
 
@@ -596,9 +656,15 @@ eingespielte `0001_init.sql` anzufassen:
   Bootstrap-Admins haben keine Zeile), `login`, `name`, `key_hash` (SHA-256,
   unique), `prefix` (die ersten Zeichen des Tokens für die Liste), `created_at`,
   `last_used_at`, `revoked_at`; Index auf `github_id`
+- `users` + `user_connections` (`0006_users.sql`) — `users.id` (bigserial),
+  `login`, `created_at`, `deleted_at` (soft delete); `user_connections` mit
+  `user_id` (FK, cascade), `provider` (`github`/`lichess`), `provider_id`,
+  `login`, `created_at`, `UNIQUE (provider, provider_id)` und
+  `UNIQUE (user_id, provider)`
 
 Alle Zeiten sind Unix-Sekunden in `bigint`. Sessions und Raumeinladungen bleiben
-signierte Tokens ohne Tabelle.
+signierte Tokens ohne Tabelle; die Konten und Verbindungen stehen in der
+Datenbank.
 
 ### MCP (`/mcp`)
 
@@ -708,9 +774,11 @@ Datenbank).
 - `src/online/board.ts` – die Brett-Klasse der Online-Seite; `src/sandbox/main.ts`
   benutzt sie mit zusätzlichen Optionen (`friction`, `factor`, `maxGesture`) für
   den Zugzeit-Turbo und entscheidet die Züge lokal.
-- `src/online/identity.ts` – das Gast-Token (`localStorage`, Erneuerung eine
-  Woche vor Ablauf); `net.ts` schickt es als erste Websocket-Nachricht,
-  `api.ts` hält die API-Basis.
+- `src/online/identity.ts` – Identität des Browsers: Login-Session über
+  `/auth/me` (GitHub/Lichess), sonst Gast-Token (`localStorage`, Erneuerung eine
+  Woche vor Ablauf); `net.ts` schickt den Token als erste Websocket-Nachricht,
+  `api.ts` hält die API-Basis. `account.html`/`src/account/main.ts` sind der
+  Kontobereich (Verbindungen verknüpfen/entfernen, Konto löschen).
 - `src/chess/engine.ts` – kleiner vollständiger Regelteil (Rochade, en passant,
   Umwandlung, Schach/Matt/Patt), verifiziert per Perft (Startstellung, Kiwipete,
   Bauernendspiel, Umwandlungsstellung).
@@ -810,15 +878,19 @@ wird sie lokal mitgezählt. Solange der zweite Spieler fehlt, steht „Warte auf
 Gegner“.
 
 Sitze hängen nicht mehr an einem Sitzplatz-Ticket, sondern an einer
-**Session**: Jeder Browser holt sich einmalig ein Gast-Token
+**Session**: In der Lobby kann man sich mit **GitHub** oder **Lichess**
+anmelden (`/auth/...`, Session-Cookie `fc_session`, 7 Tage; `/auth/me` liefert
+den Token fürs Spiel); ohne Login holt sich der Browser einmalig ein Gast-Token
 (`POST /api/guest`, signiert mit `SESSION_SECRET`, 90 Tage gültig) und behält
-es in `localStorage` (`arrowchess:identity`). Es enthält nur eine stabile,
-zufällige `sub` (`g:` + 22 Zeichen) — keinen Sitz. Eine GitHub-Anmeldung liefert
-denselben Typ mit `k: "user"` und `sub: "gh:<id>"`; für das Spiel ist beides
-gleichwertig, die Rolle hängt allein an der `sub`. Der Matchmaker sagt dem
-Spielserver über die interne Schnittstelle (`x-internal-secret`, ein aus
-`SESSION_SECRET` abgeleiteter Schlüssel), welche `sub` welchen Sitz bekommt,
-und der Spielserver merkt sich das pro Partie:
+es in `localStorage` (`arrowchess:identity`). Beide enthalten nur eine stabile
+`sub` — `g:` + 22 Zeichen, `u:<Konto-ID>` (bzw. ohne Datenbank `gh:<id>` /
+`li:<id>`) — keinen Sitz. Für das Spiel ist alles gleichwertig, die Rolle hängt
+allein an der `sub`; der Login-Name wird zusätzlich für die Anzeige an den Uhren
+mitgegeben (Gäste haben keinen).
+Der Matchmaker sagt dem Spielserver über die interne Schnittstelle
+(`x-internal-secret`, ein aus `SESSION_SECRET` abgeleiteter Schlüssel), welche
+`sub` mit welchem Namen welchen Sitz bekommt, und der Spielserver merkt sich
+das pro Partie:
 
 - Der Client behauptet nie, wer er ist; er schickt nur sein Token. Welche
   Rechte (ziehen, werfen, Barriere, Umwandlung, Revanche) jemand hat, ergibt
@@ -908,7 +980,7 @@ Browser können bei WebSockets keine Header setzen, und ein Token in der URL
 landete in jedem Zugriffslog:
 
 ```
-Client → Server   {"type":"auth","token":"<Gast-Token>"}     (als erste Nachricht)
+Client → Server   {"type":"auth","token":"<Session-Token>"}   (als erste Nachricht)
                   {"type":"throw","from":<0..63>,"vx":<f>,"vy":<f>}
                   {"type":"drop","from":<0..63>,"to":<0..63>}
                   {"type":"promote","piece":"q"|"r"|"b"|"n"}
@@ -935,7 +1007,9 @@ verrät keine `sub` — der Client erfährt nur seine Rolle.
   "last": { "from": 52, "to": 36, "vx": 0, "vy": -9.88, "thrown": true, "ts": 1765... },
   "promotion": null,
   "rematch": { "w": false, "b": false },
-  "barrier": null
+  "barrier": null,
+  "colors": { "w": "w", "b": "b" },
+  "players": { "w": "Alice", "b": null }
 }
 ```
 
@@ -943,7 +1017,10 @@ verrät keine `sub` — der Client erfährt nur seine Rolle.
 `null`; Remis gibt es nicht. `last.to` ist `null`, wenn der Wurf danebenging
 oder blockiert wurde; `last` ist `null` vor dem ersten Zug. `promotion` ist
 entweder `null` oder `{"from":52,"to":4,"color":"w"}`: dann wartet der Zug auf
-ein `promote` des Spielers, dessen Farbe dort steht.
+ein `promote` des Spielers, dessen Farbe dort steht. `players` trägt den
+Anzeigenamen je Farbe (`null` für Gäste); bei einer Revanche wandern die Namen
+mit den Sitzen, also mit der Farbe. `colors` sagt, welche Farbe jeder Sitz
+spielt (eine Revanche tauscht sie).
 
 `barrier` ist `null` oder `{"x1":4,"y1":5,"x2":5,"y2":5}` (Felder 0..8) — die
 Barriere der aktuellen Verteidigung. `{"type":"barrier","x1":…,"y1":…,"x2":…,"y2":…}`
@@ -962,9 +1039,10 @@ weiße Sitz — so lässt sich auch ohne Matchmaker lokal eine Partie starten),
 `GET /api/health`.
 
 Der Sitz-Endpunkt ist rein intern: `POST /api/games/:id/seats` mit
-`{"seat":"w"|"b","sub":"...","exact":true|false}` (ohne `seat`: der erste freie)
-→ `{"seat":"w"|"b"|null,"player":true|false}`. `null` heißt „kein Sitz“ =
-Zuschauer; dieselbe `sub` bekommt ihren Sitz zurück. Mit `"exact":true` wird
+`{"seat":"w"|"b","sub":"...","name":"Alice"|null,"exact":true|false}` (ohne
+`seat`: der erste freie) → `{"seat":"w"|"b"|null,"player":true|false}`. `name`
+ist der Login-Name für die Uhren und fehlt bei Gästen. `null` heißt „kein Sitz“
+= Zuschauer; dieselbe `sub` bekommt ihren Sitz zurück. Mit `"exact":true` wird
 nie auf den anderen Sitz ausgewichen (`"seat":null` plus `exact` ist dann nur
 die Frage „hat diese `sub` hier einen Sitz?“).
 
@@ -1021,18 +1099,20 @@ Messungs- und abgelaufene Einladung keinen Sitz geben, und die Queue.
 
 ### Grenzen
 
-- Alles liegt im Speicher (`HashMap`), kein DB, keine Konten: eine Gastsession
-  ist die einzige „Anmeldung“ im Spiel (der GitHub-Login ist für Admins da).
-  Ein Neustart des Servers löscht alle Partien — ein alter Link öffnet dann eine
-  neue, leere Partie mit derselben ID (jede unbekannte ID wird beim Verbinden
-  angelegt).
+- Partien liegen im Speicher (`HashMap`), Konten mit ihren OAuth-Verbindungen
+  in PostgreSQL (`users`, `user_connections`); sonst gibt es keine
+  Profildaten. Gäste bleiben gleichwertig. Ein Neustart des Servers löscht
+  alle Partien — ein alter Link öffnet dann eine neue, leere Partie mit
+  derselben ID (jede unbekannte ID wird beim Verbinden angelegt).
 - Reconnect über die Session (Reload, kurzer Verbindungsabbruch); die Seite
   verbindet automatisch neu. Ein Sitz bleibt der `sub` zugeordnet, auch wenn
   der Socket weg ist — die Uhr läuft weiter, notfalls verliert man auf Zeit.
 - Zwei gleichzeitig offene Fenster mit derselben Session: das zweite wird
   abgewiesen („Sitz in einem anderen Fenster“), bis das erste geschlossen ist.
 - Kein Rematch mit demselben Gegner: nach der Partie gibt es einen neuen
-  Challenge-Link oder die Queue. Kein Rating, keine Accounts.
+  Challenge-Link oder die Queue. Kein Rating, keine Partiehistorie/Statistik;
+  Login dient der Anzeige des Namens und dem Verknüpfen von Providern im
+  Kontobereich.
 - Keine Rematch-Funktion, keine Zugliste, kein Chat, keine Haltezeit-Grenze
   (die ist im Einzelspieler optional, im Netz nicht eingebaut).
 - Das Brett ist für beide immer aus Weiß-Sicht (keine gespiegelte Ansicht).
@@ -1073,9 +1153,9 @@ offenlegen.
   der Matchmaker `TRUST_FORWARDED=1`, damit das Gast-Limit pro IP die echte
   Client-Adresse sieht (`X-Forwarded-For`, erster Eintrag).
   Nur `fling-chess` bekommt zusätzlich `/home/reinhard/docker/fling-chess-admin.env`
-  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`,
-  `PUBLIC_BASE_URL=https://fling-chess.rcbnet.work`, `ADMIN_GITHUB_IDS`) und
-  `DATABASE_URL`. Ein eigener
+  (`GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `LICHESS_CLIENT_ID` z. B.
+  `fling-chess.rcbnet.work`, `PUBLIC_BASE_URL=https://fling-chess.rcbnet.work`,
+  `ADMIN_GITHUB_IDS`) und `DATABASE_URL`. Ein eigener
   Traefik-Router (`fling-chess-app`, Priorität 30) schickt `/admin`, `/auth`,
   `/mcp` und `/api/measurements` an `fling-chess` — ohne ihn landeten sie beim
   Matchmaker, der sonst alles unter `/api` bekommt.
@@ -1083,7 +1163,8 @@ offenlegen.
   `.github/workflows/server.yml` und deployt beide Services per SSH (nur bei
   Änderungen an `server/`, `matchmaker/`, `protocol/`, `Cargo.*` — ein Neustart
   beendet laufende Partien).
-- **Datenbank:** Der Spielserver braucht einen eigenen Postgres. Läuft im
+- **Datenbank:** Der Spielserver braucht einen eigenen Postgres (Admins,
+  Einladungen, Messungen und Konten mit OAuth-Verbindungen). Läuft im
   Docker-Netz schon einer, bekommt er dort eine eigene Datenbank und einen
   eigenen Nutzer — kein Superuser, kein fremdes Schema:
 
@@ -1094,11 +1175,11 @@ offenlegen.
 
   `DATABASE_URL=postgres://fling:…@postgres:5432/fling` zeigt darauf; die
   Migrationen (`server/migrations/`) laufen beim Start, ein Volume im Container
-  ist nicht mehr nötig — Admins, Einladungen und Messungen liegen in der
+  ist nicht mehr nötig — Admins, Einladungen, Messungen und Konten liegen in der
   Datenbank. Fehlt `DATABASE_URL`, startet der Server trotzdem: Spiel und Login
-  gehen, `/admin` und `POST /api/measurements` antworten **503 „storage not
-  configured“**. Eine gesetzte, aber nicht erreichbare Datenbank bricht den Start
-  dagegen ab.
+  gehen (stateless), `/admin`, der Kontobereich und `POST /api/measurements`
+  antworten **503 „storage not configured“**. Eine gesetzte, aber nicht
+  erreichbare Datenbank bricht den Start dagegen ab.
 - **Lokal** bleibt alles relativ: Vite proxyt `/api` und `/ws` an
   `FLING_CHESS_SERVER` (Standard `http://127.0.0.1:8080`) und `/api/guest`,
   `/api/rooms` sowie `/queue` an `FLING_CHESS_MM` (Standard: dieselbe Adresse —
@@ -1106,7 +1187,7 @@ offenlegen.
   mitläuft). Lokal liefert der Release-Server `dist/` noch selbst aus
   (ServeDir-Fallback), in Produktion macht das `fling-chess-web`.
 
-Frontend-Image von Hand (dasselbe, das `.github/workflows/web.yml` baut):
+Frontend-Image von Hand (dasselbe, das `.github/workflows/web.yml` baut; `/account.html` ist eine weitere statische Seite in `dist/`):
 
 ```bash
 podman build -f web/Dockerfile -t fling-chess-web .
@@ -1125,8 +1206,9 @@ antworten sie **503** (kein Dev-Fallback).
 Der Spielserver kennt zusätzlich `PORT` (Standard 8080), `ALLOWED_ORIGINS`
 (kommagetrennt; leer = jede Origin), `ALLOW_SELF_PLAY` (nur Tests: eine `sub`
 darf beide Sitze halten), `DATABASE_URL` und `MEASURE_LINK_BASE` (siehe
-„Messungen hochladen") und die `ADMIN_*`, `GITHUB_*`- und `PUBLIC_BASE_URL` des
-[Logins und Admin-Backends](#login-und-admin-backend). `GET /api/health` liefert
+„Messungen hochladen") und die `ADMIN_*`, `GITHUB_*`, `LICHESS_CLIENT_ID`- und
+`PUBLIC_BASE_URL`-Werte des [Logins und Admin-Backends](#login-und-admin-backend).
+`GET /api/health` liefert
 `{"ok":true,"games":<n>}` für Monitoring und Healthchecks.
 
 Der Matchmaker kennt zusätzlich `PORT` (Standard 8081), `GAME_URL`,

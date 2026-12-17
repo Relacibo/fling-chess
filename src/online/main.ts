@@ -2,7 +2,7 @@ import '../style.css';
 import { type Color } from '../chess/engine';
 import { config } from '../config';
 import { Board, type BoardLast, type RenderOverrides } from './board';
-import { identity } from './identity';
+import { account, identity, type Account } from './identity';
 import {
   Connection,
   createRoom,
@@ -54,6 +54,16 @@ const resumeRow = document.getElementById('resumeRow') as HTMLDivElement;
 const resumeGameEl = document.getElementById('resumeGame') as HTMLElement;
 const resumeButton = document.getElementById('resumeButton') as HTMLButtonElement;
 const forgetButton = document.getElementById('forgetButton') as HTMLButtonElement;
+const accountRow = document.getElementById('accountRow') as HTMLDivElement;
+const accountWho = document.getElementById('accountWho') as HTMLSpanElement;
+const loginGithubEl = document.getElementById('loginGithub') as HTMLAnchorElement;
+const loginLichessEl = document.getElementById('loginLichess') as HTMLAnchorElement;
+const accountLinkEl = document.getElementById('accountLink') as HTMLAnchorElement;
+const logoutEl = document.getElementById('logout') as HTMLButtonElement;
+const clockNameEls = {
+  w: clockEls.w.querySelector<HTMLSpanElement>('.clock-name')!,
+  b: clockEls.b.querySelector<HTMLSpanElement>('.clock-name')!,
+};
 
 const LOBBY_HINT = 'Both players get 1:00 minute.';
 // The keys keep the old `arrowchess:` prefix on purpose.
@@ -280,6 +290,44 @@ function paintResume(): void {
   if (game) resumeGameEl.textContent = game;
 }
 
+const PROVIDER_NAME: Record<string, string> = {
+  github: 'GitHub',
+  lichess: 'Lichess',
+};
+
+/** The login row of the lobby: who is playing and which login works here. */
+async function paintAccount(): Promise<void> {
+  const info = await account().catch(
+    (): Account => ({ loggedIn: false, providers: [], accounts: false }),
+  );
+  accountRow.hidden = !info.loggedIn && info.providers.length === 0;
+  if (info.loggedIn) {
+    const provider = info.provider ? PROVIDER_NAME[info.provider] ?? info.provider : '';
+    accountWho.textContent = provider
+      ? `Signed in as ${info.login} (${provider})`
+      : `Signed in as ${info.login}`;
+  } else {
+    accountWho.textContent = 'Playing as guest';
+  }
+  loginGithubEl.hidden = info.loggedIn || !info.providers.includes('github');
+  loginLichessEl.hidden = info.loggedIn || !info.providers.includes('lichess');
+  accountLinkEl.hidden = !info.loggedIn || !info.accounts;
+  logoutEl.hidden = !info.loggedIn;
+
+  // come back to this page after the provider redirect
+  const next = `${location.pathname}${location.search}`;
+  const nextQuery = encodeURIComponent(next);
+  loginGithubEl.href = `/auth/github/login?next=${nextQuery}`;
+  loginLichessEl.href = `/auth/lichess/login?next=${nextQuery}`;
+}
+
+logoutEl.addEventListener('click', () => {
+  logoutEl.disabled = true;
+  void fetch('/auth/logout', { method: 'POST', credentials: 'same-origin' }).finally(() => {
+    location.assign(location.pathname);
+  });
+});
+
 resumeButton.addEventListener('click', () => {
   const game = storedGame();
   if (!game) {
@@ -472,8 +520,22 @@ function applyState(next: ServerState): void {
   paintHud();
 }
 
+function paintPlayers(): void {
+  if (!state) return;
+  for (const color of ['w', 'b'] as const) {
+    const name = state.players?.[color];
+    clockNameEls[color].textContent =
+      typeof name === 'string' && name.trim()
+        ? name
+        : color === 'w'
+          ? 'White'
+          : 'Black';
+  }
+}
+
 function paintHud(): void {
   if (!state) return;
+  paintPlayers();
   turnEl.dataset.color = state.turn;
   statusWrap.classList.remove('is-check');
 
@@ -654,8 +716,9 @@ async function boot(): Promise<void> {
     newGameEl.disabled = true;
     quickGameEl.disabled = true;
     lobbyHint.textContent =
-      error instanceof Error ? error.message : 'Guest token unavailable';
+      error instanceof Error ? error.message : 'Identity unavailable';
   }
+  void paintAccount();
   const initialGame = params.get('g');
   if (initialGame) {
     // the invitation from the link (`?i=`): it names the seat, if there is one
